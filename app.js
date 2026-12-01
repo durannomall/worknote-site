@@ -77,7 +77,7 @@ function saveFile(filename, data, type){
    reports/2026.json            확정 저장한 주간 보고 { "2026-W48": {text, savedAt} }
    memos/2026.json              월간 회고 메모 { "2026-11": {memo, updatedAt} }          */
 const DEFAULT_CFG = {
-  team_name: '도서영업부',
+  team_name: '두란노몰',
   sales: {
     columns: { member_id:'D', member_name:'E', product:'H', qty:'N', amount:'R' },
     channels: [ { id:'10949249', name:'쿠팡(로켓배송)' }, { id:'10941724', name:'네이버스마트스토어' } ],
