@@ -77,7 +77,7 @@ function saveFile(filename, data, type){
    reports/2026.json            확정 저장한 주간 보고 { "2026-W48": {text, savedAt} }
    memos/2026.json              월간 회고 메모 { "2026-11": {memo, updatedAt} }          */
 const DEFAULT_CFG = {
-  team_name: '두란노몰',
+  team_name: '도서영업부',
   sales: {
     columns: { member_id:'D', member_name:'E', product:'H', qty:'N', amount:'R' },
     channels: [ { id:'10949249', name:'쿠팡(로켓배송)' }, { id:'10941724', name:'네이버스마트스토어' } ],
@@ -551,10 +551,23 @@ async function readFile(file){
     prepUpload(); renderUpload();
   } catch(e){ toast('파일을 읽지 못했어요. .xlsx, .xls, .csv 파일인지 확인해 주세요.'); }
 }
+/* 표가 B열 등에서 시작해도 열 위치가 밀리지 않도록 항상 A1부터 읽음 */
+function sheetRows(ws){
+  if (!ws || !ws['!ref']) return [];
+  const r = XLSX.utils.decode_range(ws['!ref']); r.s.c = 0; r.s.r = 0;
+  return XLSX.utils.sheet_to_json(ws, { header:1, defval:'', raw:true, blankrows:false, range:r });
+}
 function prepUpload(){
   const up = S.upload;
-  up.rows = XLSX.utils.sheet_to_json(up.wb.Sheets[up.sheet], { header:1, defval:'', raw:true, blankrows:false });
+  up.rows = sheetRows(up.wb.Sheets[up.sheet]);
   up.res = analyzeSales(up.rows, S.cfg.sales);
+}
+function columnPeek(rows){
+  const C = S.cfg.sales.columns, keys = [['member_id','회원번호'],['amount','매출금액']];
+  const sample = rows.filter(r => r && r.some(v => v !== '' && v != null)).slice(0,3);
+  return h('div',{class:'upsum'}, '파일 앞부분에서 읽은 값: ',
+    h('ul',{class:'ly-list'}, sample.map((r,i) => h('li',null, keys.map(([k,label]) => `${C[k]}열(${label}) = ${r[colIndex(C[k])] === '' || r[colIndex(C[k])] == null ? '빈칸' : String(r[colIndex(C[k])]).slice(0,30)}`).join(' · ')))),
+    '회원번호는 숫자만, 매출금액은 숫자로 된 칸이어야 해요. 다른 값이 보이면 config.json의 열 알파벳을 확인해 주세요.');
 }
 function renderUpload(){
   const box = $('#salesUp'), up = S.upload;
@@ -574,7 +587,7 @@ function renderUpload(){
     h('select',{onchange: e => { up.sheet = e.target.value; prepUpload(); renderUpload(); }}, up.wb.SheetNames.map(n => h('option',{value:n, selected: n === up.sheet}, n)))));
   parts.push(h('p',{class:'upsum'}, `회원번호 ${C.member_id}열 · 이름 ${C.member_name}열 · 상품 ${C.product}열 · 수량 ${C.qty}열 · 매출금액 ${C.amount}열 기준으로 ${num(res.used)}행을 합산했어요.` +
     (res.exRows ? ` 제외 회원 ${num(res.exRows)}행(${won(res.exAmt)})은 뺐어요.` : '') + (res.skipped ? ` 머리글·빈 행 등 ${num(res.skipped)}행은 건너뛰었어요.` : '')));
-  if (!res.used) parts.push(h('p',{class:'warn'}, `${C.member_id}열 회원번호와 ${C.amount}열 매출금액을 찾지 못했어요. 파일 양식이 맞는지 확인해 주세요.`));
+  if (!res.used) parts.push(h('p',{class:'warn'}, `${C.member_id}열 회원번호와 ${C.amount}열 매출금액을 찾지 못했어요.`), columnPeek(up.rows));
   else parts.push(...salesView(res), h('p',{class:'upsum'}, `주간 전체 ${won(res.total)} · 회원 ${num(res.members.length)}곳 · 상품 ${num(res.products.length)}종`));
   const exists = S.sales.has(weekKey(S.mon));
   parts.push(h('div',{class:'actions'},
