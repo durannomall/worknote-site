@@ -173,13 +173,13 @@ async function ghWrite(path, data, sha, message, pretty){
   const r = await ghFetch('PUT', `/repos/${GH.repo}/contents/${encPath(path)}`, body);
   if (!r.ok) throw await ghError(r);
   const j = await r.json();
-  cache.set(path, { data, sha: j.content && j.content.sha, etag:null, localUntil: Date.now() + 20000 });
+  cache.set(path, { data, sha: j.content && j.content.sha, etag:null, localUntil: Date.now() + 90000 });
   for (const k of cache.keys()) if (k.startsWith('dir:')) cache.delete(k);
 }
 async function ghDelete(path, sha, message){
   const r = await ghFetch('DELETE', `/repos/${GH.repo}/contents/${encPath(path)}`, { message, sha, branch: GH.branch });
   if (!r.ok && r.status !== 404) throw await ghError(r);
-  cache.set(path, { data:null, sha:null, etag:null, localUntil: Date.now() + 20000 });
+  cache.set(path, { data:null, sha:null, etag:null, localUntil: Date.now() + 90000 });
   for (const k of cache.keys()) if (k.startsWith('dir:')) cache.delete(k);
 }
 /* 최신 내용을 읽고 → 고치고 → 저장. 동시에 다른 사람이 저장했으면 다시 읽어서 재시도 */
@@ -238,12 +238,17 @@ async function loadYearMaps(dir){
 }
 async function loadSales(){ const { map, years } = await loadYearMaps('sales'); S.sales = map; S.salesYears = years; S.salesLoaded = true; }
 async function loadReports(){ S.reports = (await loadYearMaps('reports')).map; }
-const weekTasksOf = d => (d && Array.isArray(d.tasks)) ? d.tasks : [];
+function uniqById(arr){
+  const m = new Map();
+  for (const t of arr || []) { if (!t) continue; const k = t.id || JSON.stringify(t); const o = m.get(k); if (!o || (t.updatedAt||0) > (o.updatedAt||0)) m.set(k, o ? { ...t } : t); }
+  return [...m.values()];
+}
+const weekTasksOf = d => (d && Array.isArray(d.tasks)) ? uniqById(d.tasks) : [];
 async function loadWeek(){
   const a = weekKey(S.mon), b = weekKey(addDays(S.mon,7));
   const [da, db] = await Promise.all([ghRead(P.week(a)), ghRead(P.week(b))]);
   if (weekKey(S.mon) !== a) return;
-  S.weekTasks = [...weekTasksOf(da.data), ...weekTasksOf(db.data)]; S.weekLoaded = true;
+  S.weekTasks = uniqById([...weekTasksOf(da.data), ...weekTasksOf(db.data)]); S.weekLoaded = true;
 }
 async function loadLastYear(){
   const {y,w} = isoOf(S.mon), key = `${y-1}-W${pad(w)}`;
@@ -257,7 +262,7 @@ async function loadMonth(){
   const [weeks, goals] = await Promise.all([Promise.all(keys.map(k => ghRead(P.week(k)))), ghRead(P.goals(y))]);
   if (S.month !== m) return;
   const weekly = weeks.flatMap(d => weekTasksOf(d.data)).filter(t => t.month === m);
-  S.monthTasks = [...((goals.data && goals.data[m]) || []), ...weekly]; S.monthLoaded = true;
+  S.monthTasks = uniqById([...((goals.data && goals.data[m]) || []), ...weekly]); S.monthLoaded = true;
 }
 async function loadArchive(){
   const Y = S.archYear;
@@ -320,7 +325,7 @@ function normTask(t){
 }
 function taskLoc(t){
   if (t.kind === 'weekly') return { path: P.week(t.week), key: t.week, get: d => weekTasksOf(d), set: (d, arr) => { d = d || { week: t.week }; d.tasks = arr; return d; } };
-  return { path: P.goals(t.month.slice(0,4)), key: t.month, get: d => (d && d[t.month]) || [], set: (d, arr) => { d = d || {}; if (arr.length) d[t.month] = arr; else delete d[t.month]; return d; } };
+  return { path: P.goals(t.month.slice(0,4)), key: t.month, get: d => uniqById((d && d[t.month]) || []), set: (d, arr) => { d = d || {}; if (arr.length) d[t.month] = arr; else delete d[t.month]; return d; } };
 }
 function putTask(t, msg){ const L = taskLoc(t); return mutate(L.path, d => { const arr = L.get(d).filter(x => x.id !== t.id); arr.push(t); return L.set(d, arr); }, msg); }
 function dropTask(t, msg){ const L = taskLoc(t); return mutate(L.path, d => { const arr = L.get(d); if (!arr.some(x => x.id === t.id)) return undefined; return L.set(d, arr.filter(x => x.id !== t.id)); }, msg); }
@@ -372,7 +377,7 @@ function ownerList(){
 }
 function taskRow(t, opt = {}){
   const chip = h('button', { class:`chip s-${t.status||'plan'}`, type:'button', title:'눌러서 상태 바꾸기 (계획→진행→완료→보류)', disabled: ro(),
-    'aria-label':`상태 ${ST[t.status]||'계획'}, 눌러서 바꾸기`, onclick: () => updTask(t, { status: NEXT[t.status] || 'doing' }) }, ST[t.status] || '계획');
+    'aria-label':`상태 ${ST[t.status]||'계획'}, 눌러서 바꾸기`, onclick: e => { const b = e.currentTarget; if (b.disabled) return; b.disabled = true; updTask(t, { status: NEXT[t.status] || 'doing' }); } }, ST[t.status] || '계획');
   const sub = firstLine(t.detail);
   const body = h('button',{class:'t-body', type:'button', title:'눌러서 업무 내용·실행 결과 보기', onclick: () => openTask(t)},
     h('span',{class:'t-line'},
@@ -439,11 +444,16 @@ function weekForm(mon){
   const ow = h('input',{type:'text', class:'f-ow', placeholder:'담당자', list:'owners', maxlength:'30','aria-label':'담당자', required:true, value: myOwner()});
   const ti = h('input',{type:'text', class:'f-ti', placeholder:'업무명', maxlength:'200','aria-label':'업무명'});
   const de = h('textarea',{class:'f-de', rows:'2', maxlength:'2000', placeholder:'업무 내용 (여러 줄 가능 · TXT에는 첫 줄만)', 'aria-label':'업무 내용'});
+  const btn = h('button',{class:'primary f-btn',type:'submit'},'추가');
   const f = h('form',{class:'addf w', onsubmit: async e => {
-    e.preventDefault(); const title = ti.value.trim(); if (!title) { ti.focus(); return; }
+    e.preventDefault(); if (btn.disabled) return;
+    const title = ti.value.trim(); if (!title) { ti.focus(); return; }
     lsSet('owner', ow.value.trim());
-    if (await addTask({ kind:'weekly', date: sel.value, type: ty.value, title, detail: de.value.trim(), owner: ow.value.trim() })) { ti.value = ''; de.value = ''; ti.focus(); }
-  }}, sel, ty, ow, ti, de, h('span',{class:'f-hint'},'실행 결과는 추가한 뒤 업무를 눌러 적어요'), h('button',{class:'primary f-btn',type:'submit'},'추가'));
+    btn.disabled = true; btn.textContent = '저장 중…';
+    const ok = await addTask({ kind:'weekly', date: sel.value, type: ty.value, title, detail: de.value.trim(), owner: ow.value.trim() });
+    btn.disabled = false; btn.textContent = '추가';
+    if (ok) { ti.value = ''; de.value = ''; ti.focus(); }
+  }}, sel, ty, ow, ti, de, h('span',{class:'f-hint'},'실행 결과는 추가한 뒤 업무를 눌러 적어요'), btn);
   de.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) f.requestSubmit(); });
   return f;
 }
@@ -726,11 +736,16 @@ function monthForm(){
   const ti = h('input',{type:'text', placeholder:'목표·일정명', maxlength:'200','aria-label':'목표·일정명'});
   const ow = h('input',{type:'text', placeholder:'담당자', list:'owners', maxlength:'30','aria-label':'담당자', required:true, value: myOwner()});
   const du = h('input',{type:'date','aria-label':'마감일 (선택)', title:'마감일 (선택)'});
+  const btn = h('button',{class:'primary',type:'submit'},'추가');
   return h('form',{class:'addf m', onsubmit: async e => {
-    e.preventDefault(); const title = ti.value.trim(); if (!title) { ti.focus(); return; }
+    e.preventDefault(); if (btn.disabled) return;
+    const title = ti.value.trim(); if (!title) { ti.focus(); return; }
     lsSet('owner', ow.value.trim());
-    if (await addTask({ kind:'monthly', type: ty.value, title, owner: ow.value.trim(), date: du.value, month: S.month })) { ti.value = ''; du.value = ''; ti.focus(); }
-  }}, ty, ti, ow, du, h('button',{class:'primary',type:'submit'},'추가'));
+    btn.disabled = true; btn.textContent = '저장 중…';
+    const ok = await addTask({ kind:'monthly', type: ty.value, title, owner: ow.value.trim(), date: du.value, month: S.month });
+    btn.disabled = false; btn.textContent = '추가';
+    if (ok) { ti.value = ''; du.value = ''; ti.focus(); }
+  }}, ty, ti, ow, du, btn);
 }
 function changeMonth(m){ S.month = m; S.monthLoaded = false; S.monthTasks = []; S.editing = null; renderMonth(); refresh(); }
 function resultList(list, box, empty){
