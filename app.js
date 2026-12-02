@@ -75,7 +75,7 @@ function saveFile(filename, data, type){
    sales/2026.json              주간 매출 요약 { "2026-W48": {...} }
    sales-items/2026-W48.json    주간 회원별·상품별 전체 합계
    reports/2026.json            확정 저장한 주간 보고 { "2026-W48": {text, savedAt} }
-   memos/2026.json              월간 회고 메모 { "2026-11": {memo, updatedAt} }          */
+   (업무 한 건: type 업무 유형, title 업무명, detail 업무 내용, owner 담당자, status, result 실행 결과_다음번 참고 사항) */
 const DEFAULT_CFG = {
   team_name: '도서영업부',
   sales: {
@@ -219,9 +219,8 @@ const S = {
   sales:new Map(), salesLoaded:false, salesYears:[], reports:new Map(), monthDoc:null,
   lastYear:{ key:'', tasks:[] }, editing:null, upload:null,
   txtMode:'all', group: lsGet('group') || 'date', rank:'member',
-  archYear: new Date().getFullYear(), arch:null, started:false
+  archYear: new Date().getFullYear(), arch:null, started:false, owner:'', resType:''
 };
-let memoDirty = false, memoSaving = false;
 const ro = () => !GH.push;
 
 function yearsNeeded(){
@@ -255,13 +254,10 @@ async function loadLastYear(){
 async function loadMonth(){
   const m = S.month, y = m.slice(0,4), { first, last } = monthParts(), keys = [];
   for (let mon = mondayOf(first); mon <= last; mon = addDays(mon,7)) keys.push(weekKey(mon));
-  const [weeks, goals, memos] = await Promise.all([Promise.all(keys.map(k => ghRead(P.week(k)))), ghRead(P.goals(y)), ghRead(P.memos(y))]);
+  const [weeks, goals] = await Promise.all([Promise.all(keys.map(k => ghRead(P.week(k)))), ghRead(P.goals(y))]);
   if (S.month !== m) return;
   const weekly = weeks.flatMap(d => weekTasksOf(d.data)).filter(t => t.month === m);
   S.monthTasks = [...((goals.data && goals.data[m]) || []), ...weekly]; S.monthLoaded = true;
-  S.monthDoc = (memos.data && memos.data[m]) || null;
-  const ta = $('#memo');
-  if (document.activeElement !== ta && !memoDirty) ta.value = (S.monthDoc && S.monthDoc.memo) || '';
 }
 async function loadArchive(){
   const Y = S.archYear;
@@ -328,8 +324,21 @@ function taskLoc(t){
 }
 function putTask(t, msg){ const L = taskLoc(t); return mutate(L.path, d => { const arr = L.get(d).filter(x => x.id !== t.id); arr.push(t); return L.set(d, arr); }, msg); }
 function dropTask(t, msg){ const L = taskLoc(t); return mutate(L.path, d => { const arr = L.get(d); if (!arr.some(x => x.id === t.id)) return undefined; return L.set(d, arr.filter(x => x.id !== t.id)); }, msg); }
+const TASK_TYPES = ['기획전','인스타그램','CRM','상품 운영','유튜브','외부 플랫폼','기타'];
+const taskTypes = () => (S.cfg && Array.isArray(S.cfg.task_types) && S.cfg.task_types.length) ? S.cfg.task_types : TASK_TYPES;
+const firstLine = v => String(v || '').split(/\r?\n/).map(x => x.trim()).find(Boolean) || '';
+const tyTag = t => t.type ? `[${t.type}] ` : '';
+const ownerOk = t => !S.owner || (t.owner || '') === S.owner;
+function myOwner(){ const o = lsGet('owner') || ''; return (o && (o === GH.login || o === GH.name)) ? '' : o; }
+function typeSel(val, required){
+  const list = taskTypes();
+  return h('select',{'aria-label':'업무 유형', required: !!required, class:'f-ty'},
+    h('option',{value:'', selected:!val, disabled: !!required}, '업무 유형'),
+    list.map(x => h('option',{value:x, selected: x === val}, x)),
+    val && !list.includes(val) ? h('option',{value:val, selected:true}, val) : null);
+}
 const addTask = o => write(() => {
-  const t = normTask({ id:newId(), kind:o.kind, title:o.title.slice(0,200), owner:(o.owner||'').slice(0,30), status:'plan', date:o.date||'', week:'', month:o.month||'', createdAt:Date.now(), updatedAt:Date.now() });
+  const t = normTask({ id:newId(), kind:o.kind, type:(o.type||'').slice(0,30), title:o.title.slice(0,200), detail:(o.detail||'').slice(0,2000), result:'', owner:(o.owner||'').slice(0,30), status:'plan', date:o.date||'', week:'', month:o.month||'', createdAt:Date.now(), updatedAt:Date.now() });
   return putTask(t, `업무 추가: ${t.title}`);
 });
 const updTask = (t, patch) => write(async () => {
@@ -351,37 +360,69 @@ const delTask = t => write(() => dropTask(t, `업무 삭제: ${t.title}`));
 
 function ownerList(){
   const set = new Set();
-  [...S.weekTasks, ...S.monthTasks, ...S.lastYear.tasks].forEach(t => { if (t.owner) set.add(t.owner); });
-  const mine = lsGet('owner'); if (mine) set.add(mine);
-  $('#owners').replaceChildren(...[...set].sort().map(n => h('option',{value:n})));
+  [...S.weekTasks, ...S.monthTasks, ...S.lastYear.tasks, ...((S.arch && S.arch.tasks) || [])].forEach(t => { if (t.owner && t.owner !== GH.login) set.add(t.owner); });
+  const mine = myOwner(); if (mine) set.add(mine);
+  const names = [...set].sort((a,b) => a.localeCompare(b,'ko'));
+  $('#owners').replaceChildren(...names.map(n => h('option',{value:n})));
+  const opts = names.includes(S.owner) || !S.owner ? names : [...names, S.owner];
+  document.querySelectorAll('.ownerSel').forEach(sel => {
+    sel.replaceChildren(h('option',{value:'', selected:!S.owner}, '전체'), ...opts.map(n => h('option',{value:n, selected: n === S.owner}, n)));
+  });
+  $('#grpWrap').hidden = !!S.owner;
 }
 function taskRow(t, opt = {}){
-  if (S.editing === t.id) return editRow(t);
   const chip = h('button', { class:`chip s-${t.status||'plan'}`, type:'button', title:'눌러서 상태 바꾸기 (계획→진행→완료→보류)', disabled: ro(),
     'aria-label':`상태 ${ST[t.status]||'계획'}, 눌러서 바꾸기`, onclick: () => updTask(t, { status: NEXT[t.status] || 'doing' }) }, ST[t.status] || '계획');
-  const body = h('span',{class:'t-body'},
-    opt.showDate && t.date ? h('span',{class:'t-date'}, mdw(parseD(t.date))) : null,
-    h('span',{class:'t-title'}, t.title), t.owner ? h('span',{class:'t-owner'}, t.owner) : null);
+  const sub = firstLine(t.detail);
+  const body = h('button',{class:'t-body', type:'button', title:'눌러서 업무 내용·실행 결과 보기', onclick: () => openTask(t)},
+    h('span',{class:'t-line'},
+      opt.showDate && t.date ? h('span',{class:'t-date'}, mdw(parseD(t.date))) : null,
+      t.type ? h('span',{class:'t-type'}, t.type) : null,
+      h('span',{class:'t-title'}, t.title),
+      t.owner ? h('span',{class:'t-owner'}, t.owner) : null,
+      t.result ? h('span',{class:'t-res', title:'실행 결과 기록됨'}, '결과') : null),
+    sub ? h('span',{class:'t-sub'}, sub) : null);
   const acts = ro() ? null : h('span',{class:'t-acts'},
-    h('button',{class:'icon',type:'button','aria-label':'수정',onclick:()=>{ S.editing = t.id; rerender(); }}, '수정'),
+    h('button',{class:'icon',type:'button','aria-label':'자세히',onclick:()=>openTask(t)}, '자세히'),
     h('button',{class:'icon danger',type:'button','aria-label':'삭제',onclick:e=>armed(e.currentTarget,'삭제?',()=>delTask(t))}, '삭제'));
   return h('div',{class:'task' + (t.status === 'done' ? ' is-done' : '')}, chip, body, acts);
 }
-function editRow(t){
-  const date = h('input',{type:'date', value:t.date||'', 'aria-label':'날짜'});
-  const title = h('input',{type:'text', value:t.title, maxlength:'200','aria-label':'업무 내용'});
-  const owner = h('input',{type:'text', value:t.owner||'', maxlength:'30', list:'owners','aria-label':'담당자', placeholder:'담당자'});
-  const cancel = () => { S.editing = null; rerender(); };
-  const f = h('form',{class:'editf', onsubmit: async e => {
+function openTask(t){
+  const d = $('#tdlg'), dis = ro(), weekly = t.kind === 'weekly';
+  const date = h('input',{type:'date', value:t.date||'', disabled:dis});
+  const type = typeSel(t.type, false); type.disabled = dis;
+  const owner = h('input',{type:'text', value:t.owner||'', maxlength:'30', list:'owners', placeholder:'담당자', disabled:dis});
+  const status = h('select',{disabled:dis}, Object.entries(ST).map(([k,v]) => h('option',{value:k, selected:(t.status||'plan') === k}, v)));
+  const title = h('input',{type:'text', value:t.title, maxlength:'200', disabled:dis});
+  const detail = h('textarea',{rows:'5', maxlength:'2000', readonly:dis, placeholder:'업무 내용을 자세히 적어 두세요. TXT에는 첫 줄만 들어가요.'});
+  const result = h('textarea',{rows:'6', maxlength:'3000', readonly:dis, placeholder:'무엇을 했고 결과가 어땠는지, 다음번에 참고할 점을 적어 두세요. TXT에는 들어가지 않고, 월간·기록 화면과 내년 같은 주차에서 다시 볼 수 있어요.'});
+  detail.value = t.detail || ''; result.value = t.result || '';
+  const fld = (label, el, cls, hint) => h('label',{class:'tf' + (cls ? ' ' + cls : '')}, h('span',null,label), el, hint ? h('small',null,hint) : null);
+  const close = () => { if (d.close) d.close(); else d.removeAttribute('open'); };
+  const saveBtn = dis ? null : h('button',{class:'primary',type:'submit'},'저장');
+  const form = h('form',{class:'tform', onsubmit: async e => {
     e.preventDefault();
+    if (dis) return close();
     const v = title.value.trim(); if (!v) { title.focus(); return; }
-    if (t.kind === 'weekly' && !date.value) { date.focus(); return; }
-    S.editing = null;
-    await updTask(t, { title:v, owner:owner.value.trim(), date: date.value });
-  }}, date, title, owner, h('button',{class:'primary sm',type:'submit'},'저장'), h('button',{class:'ghost sm',type:'button',onclick:cancel},'취소'));
-  f.addEventListener('keydown', e => { if (e.key === 'Escape') cancel(); });
-  setTimeout(() => title.focus(), 0);
-  return f;
+    if (weekly && !date.value) { date.focus(); return; }
+    const patch = { date: date.value, type: type.value, title: v.slice(0,200), owner: owner.value.trim().slice(0,30), status: status.value, detail: detail.value.slice(0,2000), result: result.value.slice(0,3000) };
+    if (Object.keys(patch).every(k => (patch[k] || '') === (t[k] || ''))) return close();
+    saveBtn.disabled = true; saveBtn.textContent = '저장 중…';
+    const ok = await updTask(t, patch);
+    saveBtn.disabled = false; saveBtn.textContent = '저장';
+    if (ok) close();
+  }},
+    h('h3',null, weekly ? '업무 상세' : '월간 목표·일정 상세'),
+    h('div',{class:'tgrid'}, fld(weekly ? '날짜' : '마감일', date), fld('업무 유형', type), fld('담당자', owner), fld('상태', status)),
+    fld('업무명', title),
+    fld('업무 내용', detail, '', 'TXT에는 첫 줄만 들어가요.'),
+    fld('실행 결과_다음번 참고 사항', result, 'res', 'TXT에는 들어가지 않아요.'),
+    h('p',{class:'muted',style:'font-size:12.5px;margin:0'}, `등록 ${hm(t.createdAt)}` + (t.updatedAt && t.updatedAt !== t.createdAt ? ` · 최근 수정 ${hm(t.updatedAt)}` : '')),
+    h('div',{class:'actions'}, saveBtn, h('button',{class:'ghost',type:'button',onclick:close}, dis ? '닫기' : '취소'),
+      dis ? null : h('button',{class:'ghost danger-btn',type:'button',style:'margin-left:auto',onclick:e=>armed(e.currentTarget,'정말 삭제할까요?', async () => { close(); await delTask(t); })}, '삭제')));
+  d.replaceChildren(form);
+  if (d.showModal) d.showModal(); else d.setAttribute('open','');
+  setTimeout(() => (dis ? null : (t.detail ? result : detail).focus()), 0);
 }
 function rerender(){
   if (S.tab === 'weekly') { renderWeekLists(); renderTxt(); }
@@ -393,13 +434,18 @@ function weekForm(mon){
   if (ro()) return '';
   const tday = todayStr();
   const sel = h('select',{'aria-label':'날짜'}, [0,1,2,3,4,5,6].map(i => { const d = addDays(mon,i); return h('option',{value:fmt(d), selected: fmt(d) === tday}, mdw(d)); }));
-  const ti = h('input',{type:'text', placeholder:'업무 내용', maxlength:'200','aria-label':'업무 내용'});
-  const ow = h('input',{type:'text', placeholder:'담당자', list:'owners', maxlength:'30','aria-label':'담당자', value: lsGet('owner')||''});
-  return h('form',{class:'addf', onsubmit: async e => {
+  sel.classList.add('f-d');
+  const ty = typeSel('', true);
+  const ow = h('input',{type:'text', class:'f-ow', placeholder:'담당자', list:'owners', maxlength:'30','aria-label':'담당자', required:true, value: myOwner()});
+  const ti = h('input',{type:'text', class:'f-ti', placeholder:'업무명', maxlength:'200','aria-label':'업무명'});
+  const de = h('textarea',{class:'f-de', rows:'2', maxlength:'2000', placeholder:'업무 내용 (여러 줄 가능 · TXT에는 첫 줄만)', 'aria-label':'업무 내용'});
+  const f = h('form',{class:'addf w', onsubmit: async e => {
     e.preventDefault(); const title = ti.value.trim(); if (!title) { ti.focus(); return; }
     lsSet('owner', ow.value.trim());
-    if (await addTask({ kind:'weekly', date: sel.value, title, owner: ow.value.trim() })) { ti.value = ''; ti.focus(); }
-  }}, sel, ti, ow, h('button',{class:'primary',type:'submit'},'추가'));
+    if (await addTask({ kind:'weekly', date: sel.value, type: ty.value, title, detail: de.value.trim(), owner: ow.value.trim() })) { ti.value = ''; de.value = ''; ti.focus(); }
+  }}, sel, ty, ow, ti, de, h('span',{class:'f-hint'},'실행 결과는 추가한 뒤 업무를 눌러 적어요'), h('button',{class:'primary f-btn',type:'submit'},'추가'));
+  de.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) f.requestSubmit(); });
+  return f;
 }
 function changeWeek(mon){
   S.mon = mondayOf(mon); S.weekLoaded = false; S.weekTasks = []; S.upload = null; S.editing = null;
@@ -624,21 +670,24 @@ function renderLastYear(){
     out.push(h('ul',{class:'ly-list'}, (s.channels||[]).map(c => h('li',null, `${c.name} ${short(c.a)}원`))));
     out.push(h('h3',null,'작년 회원 상위'), h('ol',{class:'ly-list'}, (s.top||[]).slice(0,4).map(m => h('li',null, `${m.name || m.id} · ${short(m.a)}원`))));
   }
-  if (tasks.length) out.push(h('h3',null,`작년 이 주 업무 ${tasks.length}건`), h('ul',{class:'ly-list'}, tasks.slice(0,8).map(t => h('li',null, `${t.title}${t.owner ? ` (${t.owner})` : ''}`))));
+  if (tasks.length) out.push(h('h3',null,`작년 이 주 업무 ${tasks.length}건`), h('ul',{class:'ly-list'}, tasks.slice(0,10).map(t => h('li',null,
+    h('button',{class:'linkbtn',type:'button',style:'text-decoration:none;color:inherit;text-align:left',onclick:()=>openTask(t)}, `${tyTag(t)}${t.title}${t.owner ? ` (${t.owner})` : ''}`),
+    t.result ? h('div',{class:'muted',style:'font-size:13px'}, `↳ ${firstLine(t.result)}`) : null))));
   box.replaceChildren(...out);
 }
 
 /* ---- TXT ---- */
-const tasksOfWeek = mon => { const k = weekKey(mon); return sortTasks(S.weekTasks.filter(t => t.week === k)); };
+const tasksOfWeek = mon => { const k = weekKey(mon); return sortTasks(S.weekTasks.filter(t => t.week === k && ownerOk(t))); };
+const subLine = (t, ind) => { const f = firstLine(t.detail); return f ? [`${ind}└ ${f}`] : []; };
 function taskLines(list, past){
   if (!list.length) return [' - 등록된 업무가 없습니다.'];
   const tag = t => past ? ` [${ST[t.status]||'계획'}]` : (t.status === 'hold' ? ' [보류]' : '');
-  if (S.group === 'owner') {
+  if (S.group === 'owner' && !S.owner) {
     const g = new Map(); list.forEach(t => { const o = t.owner || '담당 미정'; if (!g.has(o)) g.set(o, []); g.get(o).push(t); });
-    const out = []; for (const [o, ts] of g) { out.push(` [${o}]`); ts.forEach(t => out.push(`   · ${mdw(parseD(t.date))} ${t.title}${tag(t)}`)); }
+    const out = []; for (const [o, ts] of g) { out.push(` [${o}]`); ts.forEach(t => out.push(`   · ${mdw(parseD(t.date))} ${tyTag(t)}${t.title}${tag(t)}`, ...subLine(t, '       '))); }
     return out;
   }
-  return list.map(t => ` · ${mdw(parseD(t.date))} ${t.title}${t.owner ? ` — ${t.owner}` : ''}${tag(t)}`);
+  return list.flatMap(t => [` · ${mdw(parseD(t.date))} ${tyTag(t)}${t.title}${t.owner && !S.owner ? ` — ${t.owner}` : ''}${tag(t)}`, ...subLine(t, '     ')]);
 }
 function salesTxt(mon){
   const s = S.sales.get(weekKey(mon)), N = S.cfg.sales.top_n || 4;
@@ -653,11 +702,11 @@ function salesTxt(mon){
   return L.join('\n');
 }
 function actionTxt(mon){
-  const b = addDays(mon,7);
-  return [`■ 지난 주간 Action plan — ${weekLabel(mon)} ${rangeTxt(mon)}`, ...taskLines(tasksOfWeek(mon), true), '',
-    `■ 예정 주간 Action plan — ${weekLabel(b)} ${rangeTxt(b)}`, ...taskLines(tasksOfWeek(b), false)].join('\n');
+  const b = addDays(mon,7), who = S.owner ? ` (담당: ${S.owner})` : '';
+  return [`■ 지난 주간 Action plan — ${weekLabel(mon)} ${rangeTxt(mon)}${who}`, ...taskLines(tasksOfWeek(mon), true), '',
+    `■ 예정 주간 Action plan — ${weekLabel(b)} ${rangeTxt(b)}${who}`, ...taskLines(tasksOfWeek(b), false)].join('\n');
 }
-const fullTxt = mon => [`[${S.cfg.team_name || ''} 주간 보고] ${weekLabelY(mon)} (${rangeTxt(mon)})`.replace('[ ','['), '', '1. 주간 매출', salesTxt(mon), '', '2. Action plan', actionTxt(mon)].join('\n');
+const fullTxt = mon => [`[${S.cfg.team_name || ''} 주간 보고] ${weekLabelY(mon)} (${rangeTxt(mon)})${S.owner ? ` — 담당 ${S.owner}` : ''}`.replace('[ ','['), '', '1. 주간 매출', salesTxt(mon), '', '2. Action plan', actionTxt(mon)].join('\n');
 const currentTxt = () => S.txtMode === 'sales' ? salesTxt(S.mon) : S.txtMode === 'action' ? actionTxt(S.mon) : fullTxt(S.mon);
 function renderTxt(){
   $('#txt').value = currentTxt();
@@ -673,27 +722,23 @@ function monthWeeks(){ const { y, m } = monthParts(); const out = []; let mon = 
   for (let i = 0; i < 7; i++) { const t = addDays(mon,3); if (t.getFullYear() === y && t.getMonth() === m-1) out.push(mon); mon = addDays(mon,7); } return out; }
 function monthForm(){
   if (ro()) return '';
-  const ti = h('input',{type:'text', placeholder:'목표 또는 일정', maxlength:'200','aria-label':'목표 또는 일정'});
-  const ow = h('input',{type:'text', placeholder:'담당자', list:'owners', maxlength:'30','aria-label':'담당자', value: lsGet('owner')||''});
+  const ty = typeSel('', true);
+  const ti = h('input',{type:'text', placeholder:'목표·일정명', maxlength:'200','aria-label':'목표·일정명'});
+  const ow = h('input',{type:'text', placeholder:'담당자', list:'owners', maxlength:'30','aria-label':'담당자', required:true, value: myOwner()});
   const du = h('input',{type:'date','aria-label':'마감일 (선택)', title:'마감일 (선택)'});
   return h('form',{class:'addf m', onsubmit: async e => {
     e.preventDefault(); const title = ti.value.trim(); if (!title) { ti.focus(); return; }
     lsSet('owner', ow.value.trim());
-    if (await addTask({ kind:'monthly', title, owner: ow.value.trim(), date: du.value, month: S.month })) { ti.value = ''; du.value = ''; ti.focus(); }
-  }}, ti, ow, du, h('button',{class:'primary',type:'submit'},'추가'));
+    if (await addTask({ kind:'monthly', type: ty.value, title, owner: ow.value.trim(), date: du.value, month: S.month })) { ti.value = ''; du.value = ''; ti.focus(); }
+  }}, ty, ti, ow, du, h('button',{class:'primary',type:'submit'},'추가'));
 }
-function changeMonth(m){ if (memoDirty) saveMemo(); S.month = m; S.monthLoaded = false; S.monthTasks = []; S.monthDoc = null; memoDirty = false; $('#memo').value = ''; S.editing = null; renderMonth(); refresh(); }
-function renderMemoMeta(){
-  const d = S.monthDoc && S.monthDoc.updatedAt;
-  $('#memoMeta').textContent = memoDirty ? '저장 안 됨' : d ? `${hm(d)} 저장됨` : '';
-  $('#memo').readOnly = ro(); $('#memoSave').hidden = ro();
-}
-async function saveMemo(){
-  if (memoSaving || !memoDirty || ro()) return;
-  memoSaving = true; const m = S.month, memo = $('#memo').value.slice(0,5000);
-  const ok = await write(() => mutate(P.memos(m.slice(0,4)), d => { d = d || {}; d[m] = { memo, updatedAt: Date.now() }; return d; }, `월간 메모: ${m}`, true));
-  if (ok && S.month === m) { memoDirty = false; await refresh(); }
-  memoSaving = false; renderMemoMeta(); renderMonthTxt();
+function changeMonth(m){ S.month = m; S.monthLoaded = false; S.monthTasks = []; S.editing = null; renderMonth(); refresh(); }
+function resultList(list, box, empty){
+  const items = sortTasks(list.filter(t => (t.result || '').trim()));
+  box.replaceChildren(...(items.length ? items.map(t => h('button',{class:'ri',type:'button',onclick:()=>openTask(t)},
+    h('div',{class:'rh'}, t.date ? h('span',{class:'muted'}, mdw(parseD(t.date)) + ' ') : null, t.type ? h('span',{class:'t-type'}, t.type) : null,
+      h('b',null, t.title), t.owner ? h('span',{class:'muted'}, ` · ${t.owner}`) : null),
+    h('div',{class:'rb'}, t.result))) : [h('p',{class:'empty-note'}, empty)]));
 }
 function renderMonth(){
   const { y, m, first, last } = monthParts();
@@ -714,20 +759,22 @@ function renderMonth(){
       const all = [...goals.filter(t => t.date === ds).map(t => ({...t, _g:true})), ...sortTasks(weekly.filter(t => t.date === ds))];
       cells.push(h('div',{class:'cd' + (out ? ' out' : '') + (ds === tday ? ' today' : ''), onclick:()=>gotoWeek(mref)},
         h('span',{class:'n'}, d.getDate()),
-        all.slice(0,4).map(t => h('div',{class:`it s-${t.status}`, title:`${t.title}${t.owner ? ' · ' + t.owner : ''}`}, h('i'), h('span',null, (t._g ? '◆ ' : '') + t.title))),
+        all.slice(0,4).map(t => h('div',{class:`it s-${t.status}`, title:`${tyTag(t)}${t.title}${t.owner ? ' · ' + t.owner : ''}`}, h('i'), h('span',null, (t._g ? '◆ ' : '') + t.title))),
         all.length > 4 ? h('div',{class:'muted'}, `+${all.length-4}건`) : null));
     }
     mon = addDays(mon,7);
   }
   $('#cal').replaceChildren(...cells);
-  renderMemoMeta(); renderMonthTxt();
+  resultList(S.monthTasks, $('#mResults'), S.monthLoaded ? '아직 기록된 실행 결과가 없어요. 업무를 눌러 실행 결과와 다음번 참고 사항을 적으면 여기에 모여요.' : '불러오는 중…');
+  renderMonthTxt();
 }
 function renderMonthTxt(){
   const { y, m } = monthParts();
-  const goals = sortTasks(S.monthTasks.filter(t => t.kind === 'monthly'));
-  const weekly = sortTasks(S.monthTasks.filter(t => t.kind === 'weekly'));
-  const L = [`[${y}년 ${m}월 ${S.cfg ? S.cfg.team_name : ''} 업무 정리]`, '', '■ 월간 목표·일정'];
-  if (goals.length) goals.forEach(t => L.push(` · ${t.title}${t.owner ? ` — ${t.owner}` : ''}${t.date ? ` (마감 ${mdw(parseD(t.date))})` : ''} [${ST[t.status]||'계획'}]`));
+  const goals = sortTasks(S.monthTasks.filter(t => t.kind === 'monthly' && ownerOk(t)));
+  const weekly = sortTasks(S.monthTasks.filter(t => t.kind === 'weekly' && ownerOk(t)));
+  const own = t => t.owner && !S.owner ? ` — ${t.owner}` : '';
+  const L = [`[${y}년 ${m}월 ${S.cfg ? S.cfg.team_name : ''} 업무 정리]${S.owner ? ` — 담당 ${S.owner}` : ''}`, '', '■ 월간 목표·일정'];
+  if (goals.length) goals.forEach(t => L.push(` · ${tyTag(t)}${t.title}${own(t)}${t.date ? ` (마감 ${mdw(parseD(t.date))})` : ''} [${ST[t.status]||'계획'}]`, ...subLine(t, '     ')));
   else L.push(' - 등록된 목표가 없습니다.');
   L.push('', '■ 주차별 업무');
   const byWeek = new Map(); weekly.forEach(t => { if (!byWeek.has(t.week)) byWeek.set(t.week, []); byWeek.get(t.week).push(t); });
@@ -735,7 +782,7 @@ function renderMonthTxt(){
   [...byWeek.keys()].sort().forEach(k => {
     const ts = byWeek.get(k), mon = mondayFromKey(k);
     L.push(` ▸ ${weekLabel(mon)} (${md(mon)}~${md(addDays(mon,6))}) 완료 ${ts.filter(t=>t.status==='done').length}/${ts.length}`);
-    ts.forEach(t => L.push(`   · ${mdw(parseD(t.date))} ${t.title}${t.owner ? ` — ${t.owner}` : ''} [${ST[t.status]||'계획'}]`));
+    ts.forEach(t => L.push(`   · ${mdw(parseD(t.date))} ${tyTag(t)}${t.title}${own(t)} [${ST[t.status]||'계획'}]`, ...subLine(t, '       ')));
   });
   if (S.cfg) {
     const chs = S.cfg.sales.channels || [];
@@ -751,8 +798,6 @@ function renderMonthTxt(){
     const prevKey = `${y-1}-${pad(m)}`, prev = [...S.sales.values()].filter(s => s.month === prevKey).reduce((a,s) => a + s.total, 0);
     if (prev > 0) L.push(` 작년 ${m}월 ${won(prev)} 대비 ${signPct(sum.total, prev)}`);
   }
-  const memo = ((S.monthDoc && S.monthDoc.memo) || '').trim();
-  if (memo) L.push('', '■ 회고 메모', memo);
   $('#mTxt').value = L.join('\n');
 }
 
@@ -809,7 +854,26 @@ function renderArchive(){
   $('#aWeeks').replaceChildren(wrows.length ? h('table',null,
     h('thead',null,h('tr',null, h('th',null,'주차'), h('th',null,'기간'), ...chs.map(c => h('th',{class:'num'},c.name)), h('th',{class:'num'},'회원'), h('th',{class:'num'},'합계'), h('th',null,'회원 1위'), h('th',{class:'num'},'업무 완료'), h('th',null,'확정 보고'))),
     h('tbody',null, wrows)) : h('p',{class:'empty-note'}, `${Y}년 기록이 아직 없어요. 주간 화면에서 업무와 매출을 쌓으면 여기에 모여요.`));
+  renderTypes(tasks);
+  const rt = $('#aResType');
+  rt.replaceChildren(h('option',{value:''},'전체'), ...taskTypes().map(x => h('option',{value:x, selected: x === S.resType}, x)));
+  resultList((tasks || []).filter(t => !S.resType || t.type === S.resType), $('#aResults'), tasks ? `${Y}년에 기록된 실행 결과가 없어요.` : '불러오는 중…');
   renderRank();
+}
+function renderTypes(tasks){
+  const box = $('#aTypes');
+  if (!tasks) { box.replaceChildren(h('p',{class:'empty-note'},'불러오는 중…')); return; }
+  if (!tasks.length) { box.replaceChildren(h('p',{class:'empty-note'},'등록된 업무가 없어요.')); return; }
+  const types = [...taskTypes()]; if (tasks.some(t => !t.type)) types.push('');
+  tasks.forEach(t => { if (t.type && !types.includes(t.type)) types.splice(types.length - (types.includes('') ? 1 : 0), 0, t.type); });
+  const cell = ts => ts.length ? `${ts.length} (${ts.filter(t => t.status === 'done').length})` : '-';
+  const rows = types.map(ty => {
+    const ts = tasks.filter(t => (t.type || '') === ty);
+    return h('tr',null, h('td',null, ty || '미분류'), ...Array.from({length:12}, (_,i) => h('td',{class:'num'}, cell(ts.filter(t => (t.month||'').slice(5,7) === pad(i+1))))), h('td',{class:'num strong'}, cell(ts)));
+  });
+  box.replaceChildren(h('table',null,
+    h('thead',null,h('tr',null, h('th',null,'유형'), ...Array.from({length:12}, (_,i) => h('th',{class:'num'},`${i+1}월`)), h('th',{class:'num'},'합계'))),
+    h('tbody',null, rows)));
 }
 function renderChart(Y, cur, prev){
   const series = arr => { const v = Array(54).fill(null); arr.forEach(s => { v[s.weekNo] = s.total; }); return v; };
@@ -868,9 +932,9 @@ const period = mon => `${fmt(mon)}~${fmt(addDays(mon,6))}`;
 async function exportTasks(){
   const Y = S.archYear;
   try { await loadArchive(); } catch(e){ toast(e.message); return; }
-  const rows = [['구분','날짜','주차','기간','월','업무','담당자','상태']];
+  const rows = [['구분','날짜','주차','기간','월','업무 유형','업무명','업무 내용','담당자','상태','실행 결과_다음번 참고 사항']];
   sortTasks(S.arch.tasks).forEach(t => { const mon = t.week ? mondayFromKey(t.week) : null;
-    rows.push([t.kind === 'monthly' ? '월간 목표' : '주간 업무', t.date, mon ? weekLabelY(mon) : '', mon ? period(mon) : '', t.month, t.title, t.owner, ST[t.status]||'계획']); });
+    rows.push([t.kind === 'monthly' ? '월간 목표' : '주간 업무', t.date, mon ? weekLabelY(mon) : '', mon ? period(mon) : '', t.month, t.type || '', t.title, t.detail || '', t.owner, ST[t.status]||'계획', t.result || '']); });
   if (rows.length === 1) { toast(`${Y}년 업무 기록이 없어요.`); return; }
   saveFile(`업무기록_${Y}.csv`, toCsv(rows), csvType);
 }
@@ -902,7 +966,7 @@ async function exportItems(kind){
 
 /* ================= 이동 ================= */
 function gotoWeek(mon){ if (S.tab === 'weekly') return changeWeek(mon); S.mon = mondayOf(mon); S.weekLoaded = false; S.weekTasks = []; S.upload = null; setTab('weekly'); }
-function openMonth(m){ if (memoDirty) saveMemo(); S.month = m; S.monthLoaded = false; S.monthTasks = []; S.monthDoc = null; memoDirty = false; $('#memo').value = ''; setTab('monthly'); }
+function openMonth(m){ S.month = m; S.monthLoaded = false; S.monthTasks = []; setTab('monthly'); }
 function setTab(t){
   if (!['weekly','monthly','archive'].includes(t)) t = 'weekly';
   const changed = S.tab !== t; S.tab = t; S.editing = null;
@@ -939,10 +1003,9 @@ $('#txtDl').onclick = () => { const n = { all:'주간보고', sales:'주간매�
 $('#txtLock').onclick = () => { const k = weekKey(S.mon), text = fullTxt(S.mon); write(() => mutate(P.reports(k.slice(0,4)), d => { d = d || {}; d[k] = { text, savedAt: Date.now() }; return d; }, `주간 보고 확정: ${weekLabelY(S.mon)}`, true), '주간 보고를 기록에 확정 저장했어요.'); };
 $('#mCopy').onclick = e => copyText($('#mTxt').value, e.currentTarget);
 $('#mDl').onclick = () => saveFile(`${S.month}_월간정리.txt`, $('#mTxt').value);
-$('#memo').addEventListener('input', () => { memoDirty = true; renderMemoMeta(); });
-$('#memo').addEventListener('blur', () => { if (memoDirty) saveMemo(); });
-$('#memoSave').onclick = () => saveMemo();
-window.addEventListener('beforeunload', e => { if (memoDirty || pending > 0) { e.preventDefault(); e.returnValue = ''; } });
+document.querySelectorAll('.ownerSel').forEach(sel => sel.addEventListener('change', e => { S.owner = e.target.value; ownerList(); if (S.started && S.cfg) { renderTxt(); renderMonthTxt(); } }));
+$('#aResType').onchange = e => { S.resType = e.target.value; renderArchive(); };
+window.addEventListener('beforeunload', e => { if (pending > 0) { e.preventDefault(); e.returnValue = ''; } });
 $('#aYear').onchange = e => { S.archYear = Number(e.target.value); S.arch = null; renderArchive(); refresh(); };
 $('#exTasks').onclick = exportTasks;
 $('#exWeekly').onclick = exportWeekly;
@@ -991,7 +1054,7 @@ async function startApp(){
   const team = cfg.team_name || '';
   $('#brand').textContent = `${team} 업무노트`.trim(); document.title = `${team} 업무노트`.trim();
   $('#repoLink').href = `https://github.com/${GH.repo}`;
-  if (!lsGet('owner') && GH.name) lsSet('owner', GH.name);
+  if (lsGet('owner') && !myOwner()) lsSet('owner', '');
   $('#mForm').replaceChildren(monthForm());
   setNote('ro', GH.push ? null : '보기 전용으로 연결됐어요. 업무를 입력하거나 매출을 올리려면 쓰기 권한이 있는 접속 키가 필요해요.');
   setNote('pub', GH.isPrivate ? null : '주의: 데이터 저장소가 공개(public) 상태예요. 누구나 기록을 볼 수 있으니 저장소 Settings에서 비공개(private)로 바꿔 주세요.');
@@ -1034,6 +1097,6 @@ $('#gear').onclick = () => showSetup();
   if (!repo || !token) { GH.repo = repo; GH.branch = branch; return showSetup(); }
   try { await connect(repo, branch, token); await startApp(); }
   catch(e){ GH.token = ''; showSetup(e.message || '연결하지 못했어요.'); }
-  setInterval(() => { if (S.started && document.visibilityState === 'visible' && !S.editing && !memoDirty && !pending) refresh(); }, 30000);
+  setInterval(() => { const dlg = $('#tdlg'); if (S.started && document.visibilityState === 'visible' && !S.editing && !pending && !(dlg && dlg.open)) refresh(); }, 30000);
   document.addEventListener('visibilitychange', () => { if (S.started && document.visibilityState === 'visible' && !S.editing) refresh(); });
 })();

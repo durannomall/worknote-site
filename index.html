@@ -82,7 +82,7 @@
         <button type="button" data-mode="action" aria-selected="false">Action plan</button>
       </div>
     </header>
-    <div class="txtopts"><label>Action plan 정리 순서<select id="grp"><option value="date">날짜순</option><option value="owner">담당자별</option></select></label></div>
+    <div class="txtopts"><label>담당자<select id="ownerSel" class="ownerSel"></select></label><label id="grpWrap">Action plan 정리 순서<select id="grp"><option value="date">날짜순</option><option value="owner">담당자별</option></select></label></div>
     <textarea id="txt" readonly rows="18" aria-label="주간 보고 TXT"></textarea>
     <div class="actions">
       <button class="primary" id="txtCopy" type="button">복사</button>
@@ -107,9 +107,8 @@
       <div id="mGoals"></div><div id="mForm"></div>
     </section>
     <section class="card">
-      <header class="ch"><h2>월간 회고 메모</h2><span class="muted" id="memoMeta"></span></header>
-      <textarea id="memo" rows="8" maxlength="5000" placeholder="잘된 점, 아쉬운 점, 내년 이맘때 참고할 내용을 적어 두세요. 저장 버튼을 누르거나 다른 곳을 누르면 저장돼요."></textarea>
-      <div class="memo-actions"><button class="primary sm" type="button" id="memoSave">메모 저장</button></div>
+      <header class="ch"><h2>실행 결과·다음번 참고 사항</h2><span class="muted">TXT에는 들어가지 않아요</span></header>
+      <div id="mResults" class="res-list"></div>
     </section>
   </div>
   <section class="card">
@@ -118,6 +117,7 @@
   </section>
   <section class="card">
     <header class="ch"><h2>월간 정리 TXT</h2></header>
+    <div class="txtopts"><label>담당자<select id="mOwnerSel" class="ownerSel"></select></label></div>
     <textarea id="mTxt" readonly rows="16" aria-label="월간 정리 TXT"></textarea>
     <div class="actions">
       <button class="primary" id="mCopy" type="button">복사</button>
@@ -140,6 +140,14 @@
   <section class="card">
     <header class="ch"><h2>월별 비교</h2><span class="muted">매출은 주차의 목요일이 속한 달 기준 · 행을 누르면 월간 화면으로 이동해요</span></header>
     <div class="tbl-wrap" id="aMonths"></div>
+  </section>
+  <section class="card">
+    <header class="ch"><h2>유형별 업무 건수</h2><span class="muted">주간 업무와 월간 목표를 합친 건수 · 괄호는 완료</span></header>
+    <div class="tbl-wrap" id="aTypes"></div>
+  </section>
+  <section class="card">
+    <header class="ch"><h2>실행 결과·다음번 참고 사항</h2><label class="ysel">유형<select id="aResType"></select></label></header>
+    <div id="aResults" class="res-list"></div>
   </section>
   <section class="card">
     <header class="ch">
@@ -174,6 +182,7 @@
   <textarea id="dlgTxt" readonly rows="16"></textarea>
   <div class="actions"><button class="primary" id="dlgCopy" type="button">복사</button><button class="ghost" id="dlgClose" type="button">닫기</button></div>
 </dialog>
+<dialog id="tdlg" class="tdlg"></dialog>
 <div class="toast" id="toast" role="status" hidden></div>
 
 <script src="xlsx.full.min.js"></script>
