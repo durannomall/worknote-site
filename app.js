@@ -93,7 +93,10 @@ const GH = { api:'https://api.github.com', repo:'', branch:'main', token:'', pus
 const cache = new Map();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let pending = 0;
-function syncState(d){ pending = Math.max(0, pending + d); $('#sync').textContent = pending > 0 ? '저장 중…' : ''; }
+function syncState(d){
+  pending = Math.max(0, pending + d); $('#sync').textContent = pending > 0 ? '저장 중…' : '';
+  if (pending === 0 && S.needRefresh) { S.needRefresh = false; setTimeout(refresh, 0); }
+}
 const encPath = p => p.split('/').map(encodeURIComponent).join('/');
 function b64ToText(b64){
   const bin = atob(String(b64).replace(/\s/g,'')); const bytes = new Uint8Array(bin.length);
@@ -134,10 +137,10 @@ async function ghRead(path){
   const c = cache.get(path);
   if (c && c.data === null && c.missAt && Date.now() - c.missAt < 60000) return c; // 없는 파일은 1분 동안 다시 묻지 않음
   const r = await ghFetch('GET', `/repos/${GH.repo}/contents/${encPath(path)}?ref=${encodeURIComponent(GH.branch)}`, undefined, c && c.etag ? { 'If-None-Match': c.etag } : undefined);
-  if (r.status === 304 && c) return c;
+  if (r.status === 304 && c) { c.ts = Date.now(); return c; }
   if (r.status === 404) {
     if (c && c.localUntil > Date.now()) return c;
-    const e = { data:null, sha:null, etag:null, localUntil:0, missAt: Date.now() }; cache.set(path, e); return e;
+    const e = { data:null, sha:null, etag:null, localUntil:0, missAt: Date.now(), ts: Date.now() }; cache.set(path, e); return e;
   }
   if (!r.ok) throw await ghError(r);
   const j = await r.json();
@@ -153,7 +156,7 @@ async function ghRead(path){
   }
   let data = null;
   try { data = text.trim() ? JSON.parse(text) : null; } catch(e){ throw new Error(`데이터 저장소의 ${path} 파일 내용이 올바르지 않아요. 직접 고친 적이 있다면 확인해 주세요.`); }
-  const e = { data, sha:j.sha, etag: r.headers.get('ETag'), localUntil:0 }; cache.set(path, e); return e;
+  const e = { data, sha:j.sha, etag: r.headers.get('ETag'), localUntil:0, ts: Date.now() }; cache.set(path, e); return e;
 }
 /* 폴더 목록: [{name, path, sha}] */
 async function ghList(path){
@@ -173,19 +176,30 @@ async function ghWrite(path, data, sha, message, pretty){
   const r = await ghFetch('PUT', `/repos/${GH.repo}/contents/${encPath(path)}`, body);
   if (!r.ok) throw await ghError(r);
   const j = await r.json();
-  cache.set(path, { data, sha: j.content && j.content.sha, etag:null, localUntil: Date.now() + 90000 });
+  cache.set(path, { data, sha: j.content && j.content.sha, etag:null, localUntil: Date.now() + 90000, ts: Date.now() });
   for (const k of cache.keys()) if (k.startsWith('dir:')) cache.delete(k);
 }
 async function ghDelete(path, sha, message){
   const r = await ghFetch('DELETE', `/repos/${GH.repo}/contents/${encPath(path)}`, { message, sha, branch: GH.branch });
   if (!r.ok && r.status !== 404) throw await ghError(r);
-  cache.set(path, { data:null, sha:null, etag:null, localUntil: Date.now() + 90000 });
+  cache.set(path, { data:null, sha:null, etag:null, localUntil: Date.now() + 90000, ts: Date.now() });
   for (const k of cache.keys()) if (k.startsWith('dir:')) cache.delete(k);
 }
-/* 최신 내용을 읽고 → 고치고 → 저장. 동시에 다른 사람이 저장했으면 다시 읽어서 재시도 */
-async function mutate(path, fn, message, pretty){
+/* 같은 파일 저장은 차례대로 처리 (내 저장끼리 부딪히지 않게) */
+const queues = new Map();
+function enqueue(key, job){
+  const p = (queues.get(key) || Promise.resolve()).then(job, job);
+  queues.set(key, p);
+  const clean = () => { if (queues.get(key) === p) queues.delete(key); };
+  p.then(clean, clean);
+  return p;
+}
+/* 고치고 → 저장. 방금 읽은 내용이 있으면 바로 저장하고, 다른 사람이 먼저 저장했으면(충돌) 다시 읽어서 재시도 */
+function mutate(path, fn, message, pretty){ return enqueue(path, () => mutateNow(path, fn, message, pretty)); }
+async function mutateNow(path, fn, message, pretty){
   for (let i = 0; i < 5; i++) {
-    const cur = await ghRead(path);
+    const c = cache.get(path);
+    const cur = (i === 0 && c && c.ts && Date.now() - c.ts < 120000) ? c : await ghRead(path);
     const next = fn(cur.data == null ? null : JSON.parse(JSON.stringify(cur.data)));
     if (next === undefined) return cur.data;
     try {
@@ -204,6 +218,15 @@ async function pmap(arr, n, fn){
   await Promise.all(Array.from({ length: Math.min(n, arr.length) }, async () => { while (i < arr.length) { const j = i++; out[j] = await fn(arr[j]); } }));
   return out;
 }
+/* 화면은 먼저 바꾸고 저장은 뒤에서. 실패하면 저장된 내용으로 되돌림 */
+function save(fn, okMsg){
+  if (!GH.push) { toast('보기 전용 연결이에요. 저장하려면 쓰기 권한이 있는 접속 키가 필요해요.'); refresh(); return Promise.resolve(false); }
+  syncState(1);
+  return Promise.resolve().then(fn).then(
+    () => { if (okMsg) toast(okMsg); return true; },
+    e => { toast(`${(e && e.message) || '저장하지 못했어요.'} 화면을 저장된 내용으로 되돌렸어요.`); S.needRefresh = true; return false; })
+    .finally(() => syncState(-1));
+}
 async function write(fn, okMsg){
   if (!GH.push) { toast('보기 전용 연결이에요. 저장하려면 쓰기 권한이 있는 접속 키가 필요해요.'); return false; }
   syncState(1);
@@ -218,8 +241,9 @@ const S = {
   weekTasks:[], weekLoaded:false, monthTasks:[], monthLoaded:false,
   sales:new Map(), salesLoaded:false, salesYears:[], reports:new Map(), monthDoc:null,
   lastYear:{ key:'', tasks:[] }, editing:null, upload:null,
-  txtMode:'all', group: lsGet('group') || 'date', rank:'member',
-  archYear: new Date().getFullYear(), arch:null, started:false, owner:'', resType:''
+  txtMode:'all', rank:'member',
+  archYear: new Date().getFullYear(), arch:null, started:false, owner:'', resType:'',
+  events:[], evCols:null, evSales:new Map(), evUp:null, needRefresh:false
 };
 const ro = () => !GH.push;
 
@@ -238,6 +262,8 @@ async function loadYearMaps(dir){
 }
 async function loadSales(){ const { map, years } = await loadYearMaps('sales'); S.sales = map; S.salesYears = years; S.salesLoaded = true; }
 async function loadReports(){ S.reports = (await loadYearMaps('reports')).map; }
+async function loadEvSales(){ S.evSales = (await loadYearMaps('event-sales')).map; }
+async function loadEvents(){ const d = (await ghRead('events.json')).data || {}; S.events = Array.isArray(d.events) ? d.events : []; S.evCols = d.cols || null; }
 function uniqById(arr){
   const m = new Map();
   for (const t of arr || []) { if (!t) continue; const k = t.id || JSON.stringify(t); const o = m.get(k); if (!o || (t.updatedAt||0) > (o.updatedAt||0)) m.set(k, o ? { ...t } : t); }
@@ -292,12 +318,13 @@ async function loadItems(){
 let refreshing = null, refreshAgain = false;
 async function refresh(){
   if (!S.started) return;
+  if (pending > 0) { S.needRefresh = true; return; }
   if (refreshing) { refreshAgain = true; return refreshing; }
   refreshing = (async () => {
     do {
       refreshAgain = false;
       try {
-        const jobs = [loadSales(), loadReports()];
+        const jobs = [loadSales(), loadReports(), loadEvSales(), loadEvents()];
         if (S.tab === 'weekly') jobs.push(loadWeek(), loadLastYear());
         if (S.tab === 'monthly') jobs.push(loadMonth());
         if (S.tab === 'archive') jobs.push(loadArchive());
@@ -310,7 +337,7 @@ async function refresh(){
 }
 function renderCurrent(){
   ownerList();
-  if (S.tab === 'weekly') { if (!S.editing) renderWeekLists(); renderSales(); if (!S.upload) renderUpload(); renderLastYear(); renderTxt(); }
+  if (S.tab === 'weekly') { if (!S.editing) renderWeekLists(); renderSales(); if (!S.upload) renderUpload(); renderEvents(); renderLastYear(); renderTxt(); }
   if (S.tab === 'monthly' && !S.editing) renderMonth();
   if (S.tab === 'archive') renderArchive();
 }
@@ -342,12 +369,33 @@ function typeSel(val, required){
     list.map(x => h('option',{value:x, selected: x === val}, x)),
     val && !list.includes(val) ? h('option',{value:val, selected:true}, val) : null);
 }
-const addTask = o => write(() => {
+/* 화면에 있는 목록을 바로 고침 (저장은 뒤에서) */
+function localApply(t, removeId){
+  const wA = weekKey(S.mon), wB = weekKey(addDays(S.mon,7));
+  const rm = arr => removeId ? arr.filter(x => x.id !== removeId) : arr;
+  S.weekTasks = rm(S.weekTasks); S.monthTasks = rm(S.monthTasks); S.lastYear.tasks = rm(S.lastYear.tasks);
+  if (S.arch && S.arch.tasks) S.arch.tasks = rm(S.arch.tasks);
+  if (t) {
+    if (t.kind === 'weekly' && (t.week === wA || t.week === wB)) S.weekTasks.push(t);
+    if (t.month === S.month) S.monthTasks.push(t);
+    if (t.kind === 'weekly' && t.week === S.lastYear.key) S.lastYear.tasks.push(t);
+    if (S.arch && S.arch.tasks && (t.month || '').startsWith(S.arch.year + '-')) S.arch.tasks.push(t);
+  }
+  renderCurrent();
+}
+function addTask(o){
   const t = normTask({ id:newId(), kind:o.kind, type:(o.type||'').slice(0,30), title:o.title.slice(0,200), detail:(o.detail||'').slice(0,2000), result:'', owner:(o.owner||'').slice(0,30), status:'plan', date:o.date||'', week:'', month:o.month||'', createdAt:Date.now(), updatedAt:Date.now() });
-  return putTask(t, `업무 추가: ${t.title}`);
-});
-const updTask = (t, patch) => write(async () => {
+  if (ro()) { toast('보기 전용 연결이에요.'); return Promise.resolve(false); }
+  localApply(t);
+  return save(() => putTask(t, `업무 추가: ${t.title}`));
+}
+function updTask(t, patch){
   const nt = normTask({ ...t, ...patch, updatedAt: Date.now() });
+  if (ro()) { toast('보기 전용 연결이에요.'); return Promise.resolve(false); }
+  localApply(nt, t.id);
+  return save(() => updTaskRemote(t, patch, nt));
+}
+async function updTaskRemote(t, patch, nt){
   const a = taskLoc(t), b = taskLoc(nt);
   if (a.path === b.path && a.key === b.key) {
     await mutate(a.path, d => {
@@ -360,8 +408,12 @@ const updTask = (t, patch) => write(async () => {
     await putTask(nt, `업무 이동: ${nt.title}`);
     await dropTask(t, `업무 이동: ${nt.title}`);
   }
-});
-const delTask = t => write(() => dropTask(t, `업무 삭제: ${t.title}`));
+}
+function delTask(t){
+  if (ro()) { toast('보기 전용 연결이에요.'); return Promise.resolve(false); }
+  localApply(null, t.id);
+  return save(() => dropTask(t, `업무 삭제: ${t.title}`));
+}
 
 function ownerList(){
   const set = new Set();
@@ -373,11 +425,10 @@ function ownerList(){
   document.querySelectorAll('.ownerSel').forEach(sel => {
     sel.replaceChildren(h('option',{value:'', selected:!S.owner}, '전체'), ...opts.map(n => h('option',{value:n, selected: n === S.owner}, n)));
   });
-  $('#grpWrap').hidden = !!S.owner;
 }
 function taskRow(t, opt = {}){
   const chip = h('button', { class:`chip s-${t.status||'plan'}`, type:'button', title:'눌러서 상태 바꾸기 (계획→진행→완료→보류)', disabled: ro(),
-    'aria-label':`상태 ${ST[t.status]||'계획'}, 눌러서 바꾸기`, onclick: e => { const b = e.currentTarget; if (b.disabled) return; b.disabled = true; updTask(t, { status: NEXT[t.status] || 'doing' }); } }, ST[t.status] || '계획');
+    'aria-label':`상태 ${ST[t.status]||'계획'}, 눌러서 바꾸기`, onclick: () => updTask(t, { status: NEXT[t.status] || 'doing' }) }, ST[t.status] || '계획');
   const sub = firstLine(t.detail);
   const body = h('button',{class:'t-body', type:'button', title:'눌러서 업무 내용·실행 결과 보기', onclick: () => openTask(t)},
     h('span',{class:'t-line'},
@@ -399,7 +450,7 @@ function openTask(t){
   const owner = h('input',{type:'text', value:t.owner||'', maxlength:'30', list:'owners', placeholder:'담당자', disabled:dis});
   const status = h('select',{disabled:dis}, Object.entries(ST).map(([k,v]) => h('option',{value:k, selected:(t.status||'plan') === k}, v)));
   const title = h('input',{type:'text', value:t.title, maxlength:'200', disabled:dis});
-  const detail = h('textarea',{rows:'5', maxlength:'2000', readonly:dis, placeholder:'업무 내용을 자세히 적어 두세요. TXT에는 첫 줄만 들어가요.'});
+  const detail = h('textarea',{rows:'5', maxlength:'2000', readonly:dis, placeholder:'업무 내용을 자세히 적어 두세요.'});
   const result = h('textarea',{rows:'6', maxlength:'3000', readonly:dis, placeholder:'무엇을 했고 결과가 어땠는지, 다음번에 참고할 점을 적어 두세요. TXT에는 들어가지 않고, 월간·기록 화면과 내년 같은 주차에서 다시 볼 수 있어요.'});
   detail.value = t.detail || ''; result.value = t.result || '';
   const fld = (label, el, cls, hint) => h('label',{class:'tf' + (cls ? ' ' + cls : '')}, h('span',null,label), el, hint ? h('small',null,hint) : null);
@@ -412,19 +463,17 @@ function openTask(t){
     if (weekly && !date.value) { date.focus(); return; }
     const patch = { date: date.value, type: type.value, title: v.slice(0,200), owner: owner.value.trim().slice(0,30), status: status.value, detail: detail.value.slice(0,2000), result: result.value.slice(0,3000) };
     if (Object.keys(patch).every(k => (patch[k] || '') === (t[k] || ''))) return close();
-    saveBtn.disabled = true; saveBtn.textContent = '저장 중…';
-    const ok = await updTask(t, patch);
-    saveBtn.disabled = false; saveBtn.textContent = '저장';
-    if (ok) close();
+    close();
+    updTask(t, patch);
   }},
     h('h3',null, weekly ? '업무 상세' : '월간 목표·일정 상세'),
     h('div',{class:'tgrid'}, fld(weekly ? '날짜' : '마감일', date), fld('업무 유형', type), fld('담당자', owner), fld('상태', status)),
     fld('업무명', title),
-    fld('업무 내용', detail, '', 'TXT에는 첫 줄만 들어가요.'),
+    fld('업무 내용', detail, '', '주간 보고 TXT에는 모두, 월간 정리 TXT에는 첫 줄만 들어가요.'),
     fld('실행 결과_다음번 참고 사항', result, 'res', 'TXT에는 들어가지 않아요.'),
     h('p',{class:'muted',style:'font-size:12.5px;margin:0'}, `등록 ${hm(t.createdAt)}` + (t.updatedAt && t.updatedAt !== t.createdAt ? ` · 최근 수정 ${hm(t.updatedAt)}` : '')),
     h('div',{class:'actions'}, saveBtn, h('button',{class:'ghost',type:'button',onclick:close}, dis ? '닫기' : '취소'),
-      dis ? null : h('button',{class:'ghost danger-btn',type:'button',style:'margin-left:auto',onclick:e=>armed(e.currentTarget,'정말 삭제할까요?', async () => { close(); await delTask(t); })}, '삭제')));
+      dis ? null : h('button',{class:'ghost danger-btn',type:'button',style:'margin-left:auto',onclick:e=>armed(e.currentTarget,'정말 삭제할까요?', () => { close(); delTask(t); })}, '삭제')));
   d.replaceChildren(form);
   if (d.showModal) d.showModal(); else d.setAttribute('open','');
   setTimeout(() => (dis ? null : (t.detail ? result : detail).focus()), 0);
@@ -435,7 +484,7 @@ function rerender(){
 }
 
 /* ================= 주간 화면 ================= */
-function weekForm(mon){
+function weekForm(mon, box){
   if (ro()) return '';
   const tday = todayStr();
   const sel = h('select',{'aria-label':'날짜'}, [0,1,2,3,4,5,6].map(i => { const d = addDays(mon,i); return h('option',{value:fmt(d), selected: fmt(d) === tday}, mdw(d)); }));
@@ -443,16 +492,16 @@ function weekForm(mon){
   const ty = typeSel('', true);
   const ow = h('input',{type:'text', class:'f-ow', placeholder:'담당자', list:'owners', maxlength:'30','aria-label':'담당자', required:true, value: myOwner()});
   const ti = h('input',{type:'text', class:'f-ti', placeholder:'업무명', maxlength:'200','aria-label':'업무명'});
-  const de = h('textarea',{class:'f-de', rows:'2', maxlength:'2000', placeholder:'업무 내용 (여러 줄 가능 · TXT에는 첫 줄만)', 'aria-label':'업무 내용'});
+  const de = h('textarea',{class:'f-de', rows:'2', maxlength:'2000', placeholder:'업무 내용 (여러 줄 가능)', 'aria-label':'업무 내용'});
   const btn = h('button',{class:'primary f-btn',type:'submit'},'추가');
-  const f = h('form',{class:'addf w', onsubmit: async e => {
-    e.preventDefault(); if (btn.disabled) return;
+  const f = h('form',{class:'addf w', onsubmit: e => {
+    e.preventDefault();
     const title = ti.value.trim(); if (!title) { ti.focus(); return; }
     lsSet('owner', ow.value.trim());
-    btn.disabled = true; btn.textContent = '저장 중…';
-    const ok = await addTask({ kind:'weekly', date: sel.value, type: ty.value, title, detail: de.value.trim(), owner: ow.value.trim() });
-    btn.disabled = false; btn.textContent = '추가';
-    if (ok) { ti.value = ''; de.value = ''; ti.focus(); }
+    const o = { kind:'weekly', date: sel.value, type: ty.value, title, detail: de.value.trim(), owner: ow.value.trim() };
+    ti.value = ''; de.value = '';
+    addTask(o);
+    setTimeout(() => { const n = $(`#${box}`).querySelector('.f-ti'); if (n) n.focus(); }, 0);
   }}, sel, ty, ow, ti, de, h('span',{class:'f-hint'},'실행 결과는 추가한 뒤 업무를 눌러 적어요'), btn);
   de.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) f.requestSubmit(); });
   return f;
@@ -469,9 +518,10 @@ function renderWeekHeader(){
   $('#rA').textContent = `${rangeTxt(a)} · TXT의 지난 주간 Action plan`;
   $('#hB').textContent = `${weekLabel(b)} 계획`;
   $('#rB').textContent = `${rangeTxt(b)} · TXT의 예정 주간 Action plan`;
-  $('#fA').replaceChildren(weekForm(a));
-  $('#fB').replaceChildren(weekForm(b));
-  renderWeekLists(); renderSales(); renderUpload(); renderLastYear(); renderTxt();
+  $('#fA').replaceChildren(weekForm(a, 'fA'));
+  $('#fB').replaceChildren(weekForm(b, 'fB'));
+  S.evUp = null;
+  renderWeekLists(); renderSales(); renderUpload(); renderEvents(); renderLastYear(); renderTxt();
 }
 function renderDays(mon, box, countEl){
   const key = weekKey(mon);
@@ -501,7 +551,9 @@ function carryOver(left){
   const from = weekKey(S.mon), ids = new Set(left.map(t => t.id));
   const moved = left.map(t => normTask({ ...t, date: fmt(addDays(parseD(t.date),7)), updatedAt: Date.now() }));
   const to = moved[0].week;
-  return write(async () => {
+  if (ro()) return;
+  moved.forEach(t => localApply(t, t.id));
+  return save(async () => {
     await mutate(P.week(to), d => { d = d || { week:to, tasks:[] }; d.tasks = weekTasksOf(d).filter(x => !ids.has(x.id)).concat(moved); return d; }, `미완료 업무 ${moved.length}건 다음 주로 이동`);
     await mutate(P.week(from), d => { if (!d) return undefined; d.tasks = weekTasksOf(d).filter(x => !ids.has(x.id)); return d; }, `미완료 업무 ${moved.length}건 다음 주로 이동`);
   }, '미완료 업무를 다음 주로 옮겼어요.');
@@ -588,10 +640,10 @@ function renderSales(){
     h('ol',{start:String((S.cfg.sales.top_n||4)+1)}, rest.map(m => h('li',null, h('span',null,`${m.id} ${m.name}`), h('span',null,won(m.a)))))) : null;
   const meta = h('div',{class:'actions'},
     h('span',{class:'muted'}, `회원 ${num(s.memberCount)}곳 · 회원 매출 ${won(s.memberTotal)} · 제외 ${num(s.exRows)}행 · ${s.fileName||'파일'} ${hm(s.uploadedAt)} 업로드`),
-    ro() ? null : h('button',{class:'icon danger',type:'button',onclick:e=>armed(e.currentTarget,'매출 자료 삭제?', () => write(async () => {
+    ro() ? null : h('button',{class:'icon danger',type:'button',onclick:e=>armed(e.currentTarget,'매출 자료 삭제?', () => { S.sales.delete(key); renderSales(); renderUpload(); renderTxt(); save(async () => {
       await mutate(P.sales(key.slice(0,4)), d => { if (!d || !d[key]) return undefined; delete d[key]; return d; }, `주간 매출 삭제: ${key}`);
       await mutate(P.items(key), d => d ? null : undefined, `매출 상세 삭제: ${key}`);
-    }, '매출 자료를 삭제했어요.'))}, '이 주 매출 삭제'));
+    }, '매출 자료를 삭제했어요.'); })}, '이 주 매출 삭제'));
   box.replaceChildren(...salesView({ channels: s.channels||[], members: s.top||[] }), more, meta);
 }
 async function readFile(file){
@@ -658,11 +710,14 @@ async function saveSales(){
     total: res.total, memberTotal: res.memberTotal, channels: res.channels, memberCount: res.members.length,
     productCount: res.products.length, rowCount: res.used, exRows: res.exRows, exAmt: res.exAmt,
     fileName: up.fileName, uploadedAt: Date.now(), top: res.members.slice(0,10) };
-  const ok = await write(async () => {
+  const mon = S.mon;
+  S.sales.set(key, summary); S.upload = null;
+  if (S.arch) S.arch.items = null;
+  renderSales(); renderUpload(); renderLastYear(); renderTxt();
+  save(async () => {
     await mutate(P.items(key), () => ({ week:key, members: res.members, products: res.products }), `매출 상세 저장: ${key}`);
-    await mutate(P.sales(y), d => { d = d || {}; d[key] = summary; return d; }, `주간 매출 저장: ${weekLabelY(S.mon)}`, true);
-  }, `${weekLabel(S.mon)} 매출을 저장했어요.`);
-  if (ok) { S.upload = null; renderUpload(); }
+    await mutate(P.sales(y), d => { d = d || {}; d[key] = summary; return d; }, `주간 매출 저장: ${weekLabelY(mon)}`, true);
+  }, `${weekLabel(mon)} 매출을 저장했어요.`);
 }
 
 function renderLastYear(){
@@ -671,7 +726,7 @@ function renderLastYear(){
   const mon = mondayFromKey(key);
   $('#lyMeta').textContent = `${weekLabelY(mon)} · ${md(mon)}~${md(addDays(mon,6))}`;
   const s = S.sales.get(key), tasks = sortTasks(S.lastYear.tasks);
-  if (!s && !tasks.length) { box.replaceChildren(h('p',{class:'empty-note'}, '작년 이맘때 기록이 아직 없어요. 올해 기록이 쌓이면 내년 이 자리에 비교 자료가 나타나요.')); return; }
+  if (!s && !tasks.length && !S.evSales.get(key)) { box.replaceChildren(h('p',{class:'empty-note'}, '작년 이맘때 기록이 아직 없어요. 올해 기록이 쌓이면 내년 이 자리에 비교 자료가 나타나요.')); return; }
   const out = [];
   if (s) {
     const cur = S.sales.get(weekKey(S.mon));
@@ -680,6 +735,8 @@ function renderLastYear(){
     out.push(h('ul',{class:'ly-list'}, (s.channels||[]).map(c => h('li',null, `${c.name} ${short(c.a)}원`))));
     out.push(h('h3',null,'작년 회원 상위'), h('ol',{class:'ly-list'}, (s.top||[]).slice(0,4).map(m => h('li',null, `${m.name || m.id} · ${short(m.a)}원`))));
   }
+  const lev = S.evSales.get(key);
+  if (lev && (lev.events||[]).length) out.push(h('h3',null,'작년 이벤트 매출'), h('ul',{class:'ly-list'}, lev.events.map(x => h('li',null, `${x.name || x.id} · 수량 ${num(x.q)} · ${short(x.a)}원`))));
   if (tasks.length) out.push(h('h3',null,`작년 이 주 업무 ${tasks.length}건`), h('ul',{class:'ly-list'}, tasks.slice(0,10).map(t => h('li',null,
     h('button',{class:'linkbtn',type:'button',style:'text-decoration:none;color:inherit;text-align:left',onclick:()=>openTask(t)}, `${tyTag(t)}${t.title}${t.owner ? ` (${t.owner})` : ''}`),
     t.result ? h('div',{class:'muted',style:'font-size:13px'}, `↳ ${firstLine(t.result)}`) : null))));
@@ -689,32 +746,47 @@ function renderLastYear(){
 /* ---- TXT ---- */
 const tasksOfWeek = mon => { const k = weekKey(mon); return sortTasks(S.weekTasks.filter(t => t.week === k && ownerOk(t))); };
 const subLine = (t, ind) => { const f = firstLine(t.detail); return f ? [`${ind}└ ${f}`] : []; };
-function taskLines(list, past){
-  if (!list.length) return [' - 등록된 업무가 없습니다.'];
-  const tag = t => past ? ` [${ST[t.status]||'계획'}]` : (t.status === 'hold' ? ' [보류]' : '');
-  if (S.group === 'owner' && !S.owner) {
-    const g = new Map(); list.forEach(t => { const o = t.owner || '담당 미정'; if (!g.has(o)) g.set(o, []); g.get(o).push(t); });
-    const out = []; for (const [o, ts] of g) { out.push(` [${o}]`); ts.forEach(t => out.push(`   · ${mdw(parseD(t.date))} ${tyTag(t)}${t.title}${tag(t)}`, ...subLine(t, '       '))); }
-    return out;
-  }
-  return list.flatMap(t => [` · ${mdw(parseD(t.date))} ${tyTag(t)}${t.title}${t.owner && !S.owner ? ` — ${t.owner}` : ''}${tag(t)}`, ...subLine(t, '     ')]);
+const detailLines = (t, ind) => String(t.detail || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean).map(x => ind + x);
+function groupByType(list){
+  const order = taskTypes(), g = new Map();
+  list.forEach(t => { const k = (t.type || '').trim(); if (!g.has(k)) g.set(k, []); g.get(k).push(t); });
+  const rank = k => !k ? 9999 : (order.indexOf(k) < 0 ? 5000 : order.indexOf(k));
+  return [...g.keys()].sort((a,b) => rank(a) - rank(b) || a.localeCompare(b,'ko')).map(k => [k || '미분류', sortTasks(g.get(k))]);
+}
+/* past: 진행·완료만, 유형별로 한 번씩, 업무 내용 전체, [진행]만 표시 / 예정: 상태 없이 유형과 내용 */
+function planLines(list, past){
+  const items = past ? list.filter(t => t.status === 'doing' || t.status === 'done') : list;
+  if (!items.length) return [past ? ' - 진행·완료된 업무가 없습니다.' : ' - 등록된 계획이 없습니다.'];
+  const L = [];
+  groupByType(items).forEach(([ty, ts], gi) => {
+    if (gi) L.push('');
+    L.push(`[${ty}]`);
+    ts.forEach(t => {
+      L.push(` · ${t.title}${t.owner && !S.owner ? ` — ${t.owner}` : ''}${past && t.status === 'doing' ? ' [진행]' : ''}`);
+      L.push(...detailLines(t, '   '));
+    });
+  });
+  return L;
 }
 function salesTxt(mon){
   const s = S.sales.get(weekKey(mon)), N = S.cfg.sales.top_n || 4;
   const head = `[${weekLabelY(mon)} 주간 매출] ${rangeTxt(mon)}`;
-  if (!s) return head + '\n - 등록된 매출 자료가 없습니다.';
   const L = [head, ''];
-  (s.channels||[]).forEach(c => L.push(`■ ${c.name} 주간 매출금액: ${won(c.a)}`));
-  L.push('', `■ 회원 매출 상위 ${N}`);
-  const top = (s.top||[]).slice(0, N);
-  if (!top.length) L.push(' - 회원 매출이 없습니다.');
-  top.forEach((m,i) => { L.push(`${i+1}위  ${m.id} ${m.name} — ${won(m.a)} (수량 ${num(m.q)})`); L.push(`     상품: ${prodText(m)}`); });
+  if (!s) L.push(' - 등록된 매출 자료가 없습니다.');
+  else {
+    (s.channels||[]).forEach(c => L.push(`■ ${c.name} 주간 매출금액: ${won(c.a)}`));
+    L.push('', `■ 회원 매출 상위 ${N}`);
+    const top = (s.top||[]).slice(0, N);
+    if (!top.length) L.push(' - 회원 매출이 없습니다.');
+    top.forEach((m,i) => { L.push(`${i+1}위  ${m.id} ${m.name} — ${won(m.a)} (수량 ${num(m.q)})`); L.push(`     상품: ${prodText(m)}`); });
+  }
+  const ev = evTxt(mon); if (ev.length) L.push('', ...ev);
   return L.join('\n');
 }
 function actionTxt(mon){
   const b = addDays(mon,7), who = S.owner ? ` (담당: ${S.owner})` : '';
-  return [`■ 지난 주간 Action plan — ${weekLabel(mon)} ${rangeTxt(mon)}${who}`, ...taskLines(tasksOfWeek(mon), true), '',
-    `■ 예정 주간 Action plan — ${weekLabel(b)} ${rangeTxt(b)}${who}`, ...taskLines(tasksOfWeek(b), false)].join('\n');
+  return [`■ 지난 주간 Action plan — ${weekLabel(mon)} ${rangeTxt(mon)}${who}`, ...planLines(tasksOfWeek(mon), true), '',
+    `■ 예정 주간 Action plan — ${weekLabel(b)} 계획 ${rangeTxt(b)}${who}`, ...planLines(tasksOfWeek(b), false)].join('\n');
 }
 const fullTxt = mon => [`[${S.cfg.team_name || ''} 주간 보고] ${weekLabelY(mon)} (${rangeTxt(mon)})${S.owner ? ` — 담당 ${S.owner}` : ''}`.replace('[ ','['), '', '1. 주간 매출', salesTxt(mon), '', '2. Action plan', actionTxt(mon)].join('\n');
 const currentTxt = () => S.txtMode === 'sales' ? salesTxt(S.mon) : S.txtMode === 'action' ? actionTxt(S.mon) : fullTxt(S.mon);
@@ -737,14 +809,13 @@ function monthForm(){
   const ow = h('input',{type:'text', placeholder:'담당자', list:'owners', maxlength:'30','aria-label':'담당자', required:true, value: myOwner()});
   const du = h('input',{type:'date','aria-label':'마감일 (선택)', title:'마감일 (선택)'});
   const btn = h('button',{class:'primary',type:'submit'},'추가');
-  return h('form',{class:'addf m', onsubmit: async e => {
-    e.preventDefault(); if (btn.disabled) return;
+  return h('form',{class:'addf m', onsubmit: e => {
+    e.preventDefault();
     const title = ti.value.trim(); if (!title) { ti.focus(); return; }
     lsSet('owner', ow.value.trim());
-    btn.disabled = true; btn.textContent = '저장 중…';
-    const ok = await addTask({ kind:'monthly', type: ty.value, title, owner: ow.value.trim(), date: du.value, month: S.month });
-    btn.disabled = false; btn.textContent = '추가';
-    if (ok) { ti.value = ''; du.value = ''; ti.focus(); }
+    const o = { kind:'monthly', type: ty.value, title, owner: ow.value.trim(), date: du.value, month: S.month };
+    ti.value = ''; du.value = '';
+    addTask(o); ti.focus();
   }}, ty, ti, ow, du, btn);
 }
 function changeMonth(m){ S.month = m; S.monthLoaded = false; S.monthTasks = []; S.editing = null; renderMonth(); refresh(); }
@@ -870,6 +941,7 @@ function renderArchive(){
     h('thead',null,h('tr',null, h('th',null,'주차'), h('th',null,'기간'), ...chs.map(c => h('th',{class:'num'},c.name)), h('th',{class:'num'},'회원'), h('th',{class:'num'},'합계'), h('th',null,'회원 1위'), h('th',{class:'num'},'업무 완료'), h('th',null,'확정 보고'))),
     h('tbody',null, wrows)) : h('p',{class:'empty-note'}, `${Y}년 기록이 아직 없어요. 주간 화면에서 업무와 매출을 쌓으면 여기에 모여요.`));
   renderTypes(tasks);
+  renderCheck(tasks);
   const rt = $('#aResType');
   rt.replaceChildren(h('option',{value:''},'전체'), ...taskTypes().map(x => h('option',{value:x, selected: x === S.resType}, x)));
   resultList((tasks || []).filter(t => !S.resType || t.type === S.resType), $('#aResults'), tasks ? `${Y}년에 기록된 실행 결과가 없어요.` : '불러오는 중…');
@@ -979,6 +1051,290 @@ async function exportItems(kind){
   } catch(e){ meta.textContent = ''; toast(e.message || '자료를 모으지 못했어요.'); }
 }
 
+/* ================= 주간 이벤트 매출 ================= */
+/* 저장 구조: events.json { events:[{id, name, addedAt}], cols:{id,name,qty,amount 머리글} }
+              event-sales/2026.json { "2026-W49": { events:[{id,name,q,a,rows}], total, qty, ... } } */
+const EV_KW = {
+  id: ['이벤트id','이벤트번호','이벤트코드','이벤트no','기획전id','기획전번호','기획전코드','eventid','eventno','eventcode'],
+  qty: ['판매수량','주문수량','수량','qty','quantity'],
+  amount: ['결제금액','매출금액','판매금액','주문금액','실결제금액','합계금액','금액','매출','amount'],
+  name: ['이벤트명','기획전명','이벤트이름','이벤트제목','eventname','이벤트','기획전']
+};
+const evNorm = v => String(v == null ? '' : v).replace(/\s/g,'').toLowerCase();
+function evIdMap(){ return new Map(S.events.map(e => [e.id, e])); }
+/* 칸 값이 등록된 4자리 이벤트 ID와 같은지 */
+function evMatch(v, ids){
+  if (v === '' || v == null) return null;
+  if (typeof v === 'number') { if (!Number.isFinite(v)) return null; return ids.get(String(Math.round(v)).padStart(4,'0')) || null; }
+  const s = String(v).trim();
+  if (/^\d{1,4}$/.test(s)) return ids.get(s.padStart(4,'0')) || null;
+  for (const x of (s.match(/\d+/g) || [])) if (x.length === 4 && ids.has(x)) return ids.get(x);
+  return null;
+}
+function evHeaderRow(rows){
+  const all = Object.values(EV_KW).flat();
+  let best = -1, bestHits = 1;
+  for (let r = 0; r < Math.min(rows.length, 20); r++) {
+    const hits = (rows[r] || []).filter(c => typeof c === 'string' && all.some(k => evNorm(c).includes(k))).length;
+    if (hits > bestHits) { bestHits = hits; best = r; }
+  }
+  return best;
+}
+function evGuess(headers, key, used){
+  for (const kw of EV_KW[key]) {
+    const i = headers.findIndex((hd, j) => {
+      if (used.has(j)) return false;
+      const n = evNorm(hd);
+      if (!n.includes(kw)) return false;
+      if (key === 'name' && /(번호|코드|id|no)$/.test(n)) return false;
+      if (key === 'amount' && /(율|률|단가|할인)/.test(n)) return false;
+      return true;
+    });
+    if (i >= 0) return i;
+  }
+  return -1;
+}
+function prepEv(){
+  const u = S.evUp, ids = evIdMap();
+  u.rows = sheetRows(u.wb.Sheets[u.sheet]);
+  u.hr = evHeaderRow(u.rows);
+  const width = u.rows.reduce((m, r) => Math.max(m, (r || []).length), 0);
+  const hdr = u.hr >= 0 ? (u.rows[u.hr] || []) : [];
+  u.headers = Array.from({ length: width }, (_, i) => { const v = hdr[i]; return (v !== '' && v != null) ? String(v).trim() : ''; });
+  u.labels = u.headers.map((hd, i) => `${XLSX.utils.encode_col(i)}열${hd ? ' · ' + hd : ''}`);
+  const used = new Set(), saved = S.evCols || {}, map = {};
+  for (const k of ['id','qty','amount','name']) {
+    let i = -1;
+    if (saved[k]) i = u.headers.findIndex((hd, j) => !used.has(j) && hd === saved[k]);
+    if (i < 0) i = evGuess(u.headers, k, used);
+    map[k] = i; if (i >= 0) used.add(i);
+  }
+  // 이벤트 ID 열은 실제로 등록 ID가 가장 많이 들어 있는 열을 우선
+  const start = u.hr + 1, cnt = new Array(width).fill(0);
+  for (let r = start; r < u.rows.length; r++) { const row = u.rows[r] || []; for (let j = 0; j < width; j++) if (evMatch(row[j], ids)) cnt[j]++; }
+  const bestCol = cnt.reduce((b, c, j) => c > cnt[b] ? j : b, 0);
+  if (cnt[bestCol] > 0 && (map.id < 0 || cnt[map.id] === 0)) map.id = bestCol;
+  u.map = map; u.cnt = cnt;
+  u.res = analyzeEv(u);
+}
+function analyzeEv(u){
+  const ids = evIdMap(), agg = new Map(), m = u.map;
+  let rows = 0;
+  if (m.id < 0) return { list:[], missing:S.events.slice(), rows:0, total:0, qty:0 };
+  for (let r = u.hr + 1; r < u.rows.length; r++) {
+    const row = u.rows[r] || [], e = evMatch(row[m.id], ids);
+    if (!e) continue;
+    let x = agg.get(e.id); if (!x) { x = { id:e.id, name:'', q:0, a:0, rows:0 }; agg.set(e.id, x); }
+    if (!x.name && m.name >= 0) { const nm = String(row[m.name] == null ? '' : row[m.name]).trim(); if (nm && !/^\d+$/.test(nm)) x.name = nm.slice(0,120); }
+    const q = m.qty >= 0 ? toNum(row[m.qty]) : NaN, a = m.amount >= 0 ? toNum(row[m.amount]) : NaN;
+    if (!isNaN(q)) x.q += q; if (!isNaN(a)) x.a += a;
+    x.rows++; rows++;
+  }
+  const list = S.events.filter(e => agg.has(e.id)).map(e => { const x = agg.get(e.id); return { id:e.id, name: x.name || e.name || '', q: Math.round(x.q), a: Math.round(x.a), rows: x.rows }; });
+  return { list, missing: S.events.filter(e => !agg.has(e.id)), rows,
+    total: list.reduce((s, x) => s + x.a, 0), qty: list.reduce((s, x) => s + x.q, 0) };
+}
+async function readEvFile(file){
+  if (typeof XLSX === 'undefined') { toast('엑셀 읽기 도구를 불러오지 못했어요. 페이지를 새로 고쳐 주세요.'); return; }
+  try {
+    const buf = await file.arrayBuffer(); let wb;
+    if (/\.csv$/i.test(file.name)) {
+      let text = new TextDecoder('utf-8').decode(buf);
+      if (text.includes('�')) { try { text = new TextDecoder('euc-kr').decode(buf); } catch(e){} }
+      wb = XLSX.read(text, { type:'string', raw:true });
+    } else wb = XLSX.read(buf, { type:'array' });
+    S.evUp = { fileName: file.name.slice(0,120), wb, sheet: wb.SheetNames[0] };
+    prepEv(); renderEvents();
+  } catch(e){ toast('파일을 읽지 못했어요. .xlsx, .xls, .csv 파일인지 확인해 주세요.'); }
+}
+function evTable(list, withRows){
+  const total = list.reduce((s, x) => s + x.a, 0), qty = list.reduce((s, x) => s + x.q, 0);
+  return h('div',{class:'tbl-wrap evtbl'}, h('table',null,
+    h('thead',null, h('tr',null, h('th',null,'이벤트 ID'), h('th',null,'이벤트명'), h('th',{class:'num'},'수량'), h('th',{class:'num'},'금액'), withRows ? h('th',{class:'num'},'행') : null)),
+    h('tbody',null, list.map(x => h('tr',null, h('td',{class:'id'}, x.id), h('td',null, x.name || '-'), h('td',{class:'num'}, num(x.q)), h('td',{class:'num'}, won(x.a)), withRows ? h('td',{class:'num'}, num(x.rows)) : null))),
+    list.length > 1 ? h('tfoot',null, h('tr',null, h('th',null,'합계'), h('th',null,''), h('th',{class:'num'}, num(qty)), h('th',{class:'num'}, won(total)), withRows ? h('th',null,'') : null)) : null));
+}
+function addEvent(id, name){
+  if (ro()) return;
+  S.events = S.events.filter(x => x.id !== id).concat([{ id, name, addedAt: Date.now() }]);
+  if (S.evUp) { prepEv(); }
+  renderEvents(); renderTxt();
+  save(() => mutate('events.json', d => { d = d || {}; d.events = (Array.isArray(d.events) ? d.events : []).filter(x => x.id !== id).concat([{ id, name, addedAt: Date.now() }]); return d; }, `이벤트 ID 등록: ${id}`, true));
+}
+function removeEvent(id){
+  if (ro()) return;
+  S.events = S.events.filter(x => x.id !== id);
+  if (S.evUp) { prepEv(); }
+  renderEvents(); renderTxt();
+  save(() => mutate('events.json', d => { if (!d || !Array.isArray(d.events)) return undefined; d.events = d.events.filter(x => x.id !== id); return d; }, `이벤트 ID 삭제: ${id}`, true));
+}
+function renderEvents(){
+  if (!S.cfg) return;
+  const key = weekKey(S.mon), saved = S.evSales.get(key);
+  // 등록된 이벤트 ID
+  const chips = S.events.map(e => h('span',{class:'evchip', title: e.name || ''}, h('b',null, e.id), e.name ? h('span',null, e.name) : null,
+    ro() ? null : h('button',{class:'x',type:'button','aria-label':`${e.id} 등록 해제`, onclick: ev => armed(ev.currentTarget, '해제?', () => removeEvent(e.id))}, '×')));
+  let form = null;
+  if (!ro()) {
+    const id = h('input',{type:'text', class:'ev-id', inputmode:'numeric', maxlength:'4', placeholder:'이벤트 ID 4자리', 'aria-label':'이벤트 ID 4자리'});
+    const nm = h('input',{type:'text', class:'ev-nm', maxlength:'60', placeholder:'메모 (선택 · 예: 성탄 기획전)', 'aria-label':'이벤트 메모'});
+    form = h('form',{class:'evform', onsubmit: e => {
+      e.preventDefault();
+      const v = id.value.trim();
+      if (!/^\d{4}$/.test(v)) { toast('이벤트 ID는 숫자 4자리로 입력해 주세요.'); id.focus(); return; }
+      if (S.events.some(x => x.id === v)) { toast('이미 등록된 이벤트 ID예요.'); id.select(); return; }
+      addEvent(v, nm.value.trim()); id.value = ''; nm.value = ''; id.focus();
+    }}, id, nm, h('button',{class:'ghost',type:'submit'},'ID 등록'));
+  }
+  $('#evIds').replaceChildren(
+    h('div',{class:'evlabel'}, `등록된 이벤트 ID ${S.events.length}개`, h('span',{class:'muted'}, ' · 엑셀을 올리면 등록한 ID의 매출만 정리해요. 끝난 이벤트는 ×로 해제하세요')),
+    h('div',{class:'evchips'}, S.events.length ? chips : h('span',{class:'muted'}, '아직 없어요. 엑셀을 올리기 전에 이벤트 ID를 먼저 등록해 주세요.')),
+    form);
+  // 이 주 저장된 결과
+  $('#evMeta').textContent = saved ? `${weekLabel(S.mon)} · 합계 ${won(saved.total)}` : '';
+  $('#evSaved').replaceChildren(...(saved ? [
+    (saved.events || []).length ? evTable(saved.events) : h('p',{class:'ev-empty'}, '이 주에는 등록한 이벤트의 판매가 없었어요.'),
+    h('div',{class:'actions'}, h('span',{class:'muted'}, `${saved.fileName || '파일'} · ${hm(saved.uploadedAt)} 업로드`),
+      ro() ? null : h('button',{class:'icon danger',type:'button',onclick: e => armed(e.currentTarget, '이벤트 매출 삭제?', () => deleteEvWeek(key))}, '이 주 이벤트 매출 삭제'))
+  ] : [h('p',{class:'ev-empty'}, `${weekLabel(S.mon)} 이벤트 매출 자료가 아직 없어요.`)]));
+  // 업로드
+  const box = $('#evUp'), u = S.evUp;
+  if (ro()) { box.replaceChildren(); return; }
+  if (!u) {
+    if (!S.events.length) { box.replaceChildren(); return; }
+    const input = h('input',{type:'file', accept:'.xlsx,.xls,.csv', onchange: e => { const f = e.target.files[0]; if (f) readEvFile(f); }});
+    const lab = h('label',{class:'drop'}, input, h('b',null, saved ? '이벤트 매출 엑셀 다시 올리기' : '이벤트 매출 엑셀 올리기'), h('small',null,'파일을 끌어 놓거나 눌러서 선택하세요 · .xlsx .xls .csv'));
+    lab.addEventListener('dragover', e => { e.preventDefault(); lab.classList.add('over'); });
+    lab.addEventListener('dragleave', () => lab.classList.remove('over'));
+    lab.addEventListener('drop', e => { e.preventDefault(); lab.classList.remove('over'); const f = e.dataTransfer.files[0]; if (f) readEvFile(f); });
+    box.replaceChildren(lab); return;
+  }
+  const res = u.res;
+  const colSel = (k, label, optional) => h('label',null, label,
+    h('select',{onchange: e => { u.map[k] = Number(e.target.value); u.res = analyzeEv(u); renderEvents(); }},
+      (optional || u.map[k] < 0) ? h('option',{value:'-1', selected: u.map[k] < 0}, optional ? '사용 안 함' : '열을 골라 주세요') : null,
+      u.labels.map((lb, i) => h('option',{value:String(i), selected: u.map[k] === i}, lb + (k === 'id' && u.cnt[i] ? ` (ID ${u.cnt[i]}건)` : '')))));
+  const parts = [h('div',{class:'preview-head'}, h('b',null,'미리보기'), h('span',{class:'muted'}, ` ${u.fileName}`))];
+  if (u.wb.SheetNames.length > 1) parts.push(h('label',{class:'upsum'}, '시트 ',
+    h('select',{onchange: e => { u.sheet = e.target.value; prepEv(); renderEvents(); }}, u.wb.SheetNames.map(n => h('option',{value:n, selected: n === u.sheet}, n)))));
+  parts.push(h('p',{class:'upsum'}, '열이 맞는지 확인해 주세요. 고른 열은 팀 전체가 다음 업로드 때도 그대로 써요.'),
+    h('div',{class:'map'}, colSel('id','이벤트 ID 열'), colSel('name','이벤트명 열', true), colSel('qty','수량 열'), colSel('amount','금액 열')));
+  if (u.map.id < 0) parts.push(h('p',{class:'warn'}, '등록한 이벤트 ID가 들어 있는 열을 찾지 못했어요. 이벤트 ID 열을 골라 주세요.'));
+  else if (!res.list.length) parts.push(h('p',{class:'warn'}, '등록한 이벤트 ID와 같은 행이 없어요. 이벤트 ID 열과 등록한 ID를 확인해 주세요.'));
+  else {
+    if (u.map.qty < 0 || u.map.amount < 0) parts.push(h('p',{class:'warn'}, '수량 열과 금액 열을 골라 주세요.'));
+    parts.push(evTable(res.list, true));
+  }
+  if (res.missing.length && res.list.length) parts.push(h('p',{class:'upsum'}, `이 파일에 판매가 없는 등록 ID: ${res.missing.map(e => e.id + (e.name ? ` ${e.name}` : '')).join(', ')}`));
+  const exists = !!saved;
+  parts.push(h('div',{class:'actions'},
+    h('button',{class:'primary',type:'button', disabled: u.map.id < 0 || u.map.qty < 0 || u.map.amount < 0, onclick: e => { const go = () => saveEv(); if (exists) armed(e.currentTarget, '기존 자료를 덮어쓸까요? 한 번 더 누르세요', go); else go(); }}, `${weekLabel(S.mon)} 이벤트 매출로 저장`),
+    h('button',{class:'ghost',type:'button',onclick: () => { S.evUp = null; renderEvents(); }}, '취소'),
+    exists ? h('span',{class:'warn'}, '이 주에는 이미 저장된 이벤트 매출이 있어요.') : null));
+  box.replaceChildren(...parts);
+}
+function saveEv(){
+  const u = S.evUp, res = u.res, mon = S.mon, key = weekKey(mon), { y, w } = isoOf(mon);
+  const doc = { week:key, year:y, weekNo:w, month: monthOfWeek(mon), events: res.list, total: res.total, qty: res.qty, rows: res.rows, fileName: u.fileName, uploadedAt: Date.now() };
+  const cols = { id: u.headers[u.map.id] || '', name: u.map.name >= 0 ? (u.headers[u.map.name] || '') : '', qty: u.headers[u.map.qty] || '', amount: u.headers[u.map.amount] || '' };
+  const colsChanged = JSON.stringify(cols) !== JSON.stringify(S.evCols || {});
+  S.evSales.set(key, doc); S.evCols = cols; S.evUp = null;
+  renderEvents(); renderTxt();
+  save(async () => {
+    await mutate(`event-sales/${y}.json`, d => { d = d || {}; d[key] = doc; return d; }, `주간 이벤트 매출 저장: ${weekLabelY(mon)}`, true);
+    if (colsChanged) await mutate('events.json', d => { d = d || { events: [] }; d.cols = cols; return d; }, '이벤트 엑셀 열 기억', true);
+  }, `${weekLabel(mon)} 이벤트 매출을 저장했어요.`);
+}
+function deleteEvWeek(key){
+  S.evSales.delete(key); renderEvents(); renderTxt();
+  save(() => mutate(`event-sales/${key.slice(0,4)}.json`, d => { if (!d || !d[key]) return undefined; delete d[key]; return d; }, `주간 이벤트 매출 삭제: ${key}`, true), '이벤트 매출 자료를 삭제했어요.');
+}
+function evTxt(mon){
+  const e = S.evSales.get(weekKey(mon));
+  if (!e) return S.events.length ? ['■ 주간 이벤트 매출', ' - 등록된 이벤트 매출 자료가 없습니다.'] : [];
+  const L = ['■ 주간 이벤트 매출'];
+  if (!(e.events || []).length) L.push(' - 등록한 이벤트의 판매가 없습니다.');
+  (e.events || []).forEach(x => L.push(` · ${x.name || '이벤트'} (ID ${x.id}) — 수량 ${num(x.q)} / ${won(x.a)}`));
+  if ((e.events || []).length > 1) L.push(` 합계 — 수량 ${num(e.qty)} / ${won(e.total)}`);
+  return L;
+}
+function exportEvents(){
+  const Y = S.archYear;
+  const list = [...S.evSales.values()].filter(e => e.year === Y).sort((a, b) => a.week.localeCompare(b.week));
+  if (!list.length) { toast(`${Y}년 이벤트 매출 자료가 없어요.`); return; }
+  const rows = [['주차','기간','월','이벤트 ID','이벤트명','수량','금액']];
+  list.forEach(e => { const mon = mondayFromKey(e.week); (e.events || []).forEach(x => rows.push([weekLabelY(mon), period(mon), e.month, x.id, x.name, x.q, x.a])); });
+  saveFile(`이벤트매출_${Y}.csv`, toCsv(rows), csvType);
+}
+
+/* ================= 기록 정리 ================= */
+function cleanTask(t){
+  const tidy = v => String(v == null ? '' : v).trim();
+  const detail = String(t.detail || '').split(/\r?\n/).map(x => x.replace(/\s+$/,'')).join('\n').replace(/^\n+|\n+$/g,'');
+  return { ...t, title: tidy(t.title), owner: tidy(t.owner), type: tidy(t.type), detail };
+}
+/* 같은 id, 또는 날짜·유형·업무명·담당자·내용이 모두 같은 업무는 하나만 남김 (실행 결과·진행이 더 많이 된 쪽을 남김) */
+function dedupeTasks(arr){
+  const score = t => (t.result ? 8 : 0) + ({ done:3, doing:2, hold:1 }[t.status] || 0) + (t.updatedAt || 0) / 1e14;
+  const out = new Map();
+  uniqById(arr.map(cleanTask)).forEach(t => {
+    const k = [t.kind, t.date || '', t.month || '', t.type, t.title, t.owner, t.detail].join('\u0001');
+    const o = out.get(k); if (!o || score(t) > score(o)) out.set(k, t);
+  });
+  return [...out.values()];
+}
+async function cleanupData(){
+  if (ro()) { toast('보기 전용 연결이에요.'); return; }
+  const btn = $('#cleanBtn'), meta = $('#cleanMeta');
+  btn.disabled = true; btn.textContent = '정리 중…'; meta.textContent = '';
+  let removed = 0, fixedFiles = 0;
+  syncState(1);
+  try {
+    for (const f of (await ghList('tasks')).filter(f => /\.json$/.test(f.name))) {
+      let cut = 0;
+      await mutate(f.path, d => {
+        cut = 0;
+        if (!d || !Array.isArray(d.tasks)) return undefined;
+        const after = dedupeTasks(d.tasks);
+        if (JSON.stringify(after) === JSON.stringify(d.tasks)) return undefined;
+        cut = d.tasks.length - after.length; d.tasks = after; return d;
+      }, '기록 정리: 중복 업무 합치기');
+      if (cut) { removed += cut; fixedFiles++; }
+    }
+    for (const f of (await ghList('goals')).filter(f => /\.json$/.test(f.name))) {
+      let cut = 0;
+      await mutate(f.path, d => {
+        cut = 0;
+        if (!d) return undefined;
+        let changed = false;
+        for (const m of Object.keys(d)) {
+          if (!Array.isArray(d[m])) continue;
+          const after = dedupeTasks(d[m]);
+          if (JSON.stringify(after) !== JSON.stringify(d[m])) { cut += d[m].length - after.length; d[m] = after; changed = true; }
+        }
+        return changed ? d : undefined;
+      }, '기록 정리: 중복 월간 목표 합치기');
+      if (cut) { removed += cut; fixedFiles++; }
+    }
+    meta.textContent = removed ? `중복 ${removed}건을 정리했어요.` : '중복된 기록이 없어요. 띄어쓰기만 정리했어요.';
+  } catch(e){ toast(e.message || '정리하지 못했어요.'); meta.textContent = ''; }
+  finally {
+    btn.disabled = false; btn.textContent = '중복 기록 정리';
+    S.arch = null; S.needRefresh = true; syncState(-1);
+  }
+}
+function renderCheck(tasks){
+  const box = $('#aCheck');
+  if (!tasks) { box.replaceChildren(); return; }
+  const why = t => [!t.type ? '유형 없음' : '', (!t.owner || t.owner === GH.login) ? '담당자 확인' : ''].filter(Boolean);
+  const list = sortTasks(tasks.filter(t => why(t).length));
+  if (!list.length) { box.replaceChildren(h('p',{class:'empty-note'}, `${S.archYear}년 업무는 유형과 담당자가 모두 채워져 있어요.`)); return; }
+  box.replaceChildren(h('p',{class:'upsum',style:'margin:10px 0 0'}, `유형이나 담당자를 확인해야 하는 업무 ${list.length}건 · 누르면 고칠 수 있어요`),
+    ...list.slice(0, 60).map(t => h('button',{class:'ri',type:'button',onclick:()=>openTask(t)},
+      h('div',{class:'rh'}, t.date ? h('span',{class:'muted'}, mdw(parseD(t.date)) + ' ') : null, t.type ? h('span',{class:'t-type'}, t.type) : null,
+        h('b',null, t.title), h('span',{class:'muted'}, ` · ${t.owner || '담당자 없음'} · ${why(t).join(', ')}`)))));
+}
+
 /* ================= 이동 ================= */
 function gotoWeek(mon){ if (S.tab === 'weekly') return changeWeek(mon); S.mon = mondayOf(mon); S.weekLoaded = false; S.weekTasks = []; S.upload = null; setTab('weekly'); }
 function openMonth(m){ S.month = m; S.monthLoaded = false; S.monthTasks = []; setTab('monthly'); }
@@ -1011,11 +1367,9 @@ document.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click'
 document.querySelectorAll('[data-rank]').forEach(b => b.addEventListener('click', () => {
   S.rank = b.dataset.rank; document.querySelectorAll('[data-rank]').forEach(x => x.setAttribute('aria-selected', String(x === b))); renderRank();
 }));
-$('#grp').value = S.group;
-$('#grp').onchange = e => { S.group = e.target.value; lsSet('group', S.group); renderTxt(); };
 $('#txtCopy').onclick = e => copyText($('#txt').value, e.currentTarget);
 $('#txtDl').onclick = () => { const n = { all:'주간보고', sales:'주간매출', action:'ActionPlan' }[S.txtMode]; saveFile(`${weekKey(S.mon)}_${n}.txt`, $('#txt').value); };
-$('#txtLock').onclick = () => { const k = weekKey(S.mon), text = fullTxt(S.mon); write(() => mutate(P.reports(k.slice(0,4)), d => { d = d || {}; d[k] = { text, savedAt: Date.now() }; return d; }, `주간 보고 확정: ${weekLabelY(S.mon)}`, true), '주간 보고를 기록에 확정 저장했어요.'); };
+$('#txtLock').onclick = () => { const k = weekKey(S.mon), text = fullTxt(S.mon); if (ro()) return; S.reports.set(k, { week:k, text, savedAt: Date.now() }); renderTxt(); save(() => mutate(P.reports(k.slice(0,4)), d => { d = d || {}; d[k] = { text, savedAt: Date.now() }; return d; }, `주간 보고 확정: ${weekLabelY(S.mon)}`, true), '주간 보고를 기록에 확정 저장했어요.'); };
 $('#mCopy').onclick = e => copyText($('#mTxt').value, e.currentTarget);
 $('#mDl').onclick = () => saveFile(`${S.month}_월간정리.txt`, $('#mTxt').value);
 document.querySelectorAll('.ownerSel').forEach(sel => sel.addEventListener('change', e => { S.owner = e.target.value; ownerList(); if (S.started && S.cfg) { renderTxt(); renderMonthTxt(); } }));
@@ -1023,6 +1377,8 @@ $('#aResType').onchange = e => { S.resType = e.target.value; renderArchive(); };
 window.addEventListener('beforeunload', e => { if (pending > 0) { e.preventDefault(); e.returnValue = ''; } });
 $('#aYear').onchange = e => { S.archYear = Number(e.target.value); S.arch = null; renderArchive(); refresh(); };
 $('#exTasks').onclick = exportTasks;
+$('#exEvents').onclick = exportEvents;
+$('#cleanBtn').onclick = cleanupData;
 $('#exWeekly').onclick = exportWeekly;
 $('#exMembers').onclick = () => exportItems('member');
 $('#exProducts').onclick = () => exportItems('product');
@@ -1066,6 +1422,7 @@ async function startApp(){
   else if (GH.push) { await ghWrite('config.json', DEFAULT_CFG, null, '설정 파일 만들기', true); cfg = DEFAULT_CFG; }
   else cfg = DEFAULT_CFG;
   S.cfg = cfg;
+  try { await loadEvents(); } catch(e){}
   const team = cfg.team_name || '';
   $('#brand').textContent = `${team} 업무노트`.trim(); document.title = `${team} 업무노트`.trim();
   $('#repoLink').href = `https://github.com/${GH.repo}`;

@@ -73,6 +73,13 @@
     </aside>
   </div>
 
+  <section class="card" id="evCard">
+    <header class="ch"><h2>주간 이벤트 매출</h2><span class="muted" id="evMeta"></span></header>
+    <div id="evIds"></div>
+    <div id="evSaved"></div>
+    <div id="evUp"></div>
+  </section>
+
   <section class="card">
     <header class="ch">
       <h2>주간 보고 TXT</h2>
@@ -82,7 +89,7 @@
         <button type="button" data-mode="action" aria-selected="false">Action plan</button>
       </div>
     </header>
-    <div class="txtopts"><label>담당자<select id="ownerSel" class="ownerSel"></select></label><label id="grpWrap">Action plan 정리 순서<select id="grp"><option value="date">날짜순</option><option value="owner">담당자별</option></select></label></div>
+    <div class="txtopts"><label>담당자<select id="ownerSel" class="ownerSel"></select></label></div>
     <textarea id="txt" readonly rows="18" aria-label="주간 보고 TXT"></textarea>
     <div class="actions">
       <button class="primary" id="txtCopy" type="button">복사</button>
@@ -164,12 +171,18 @@
     <div class="tbl-wrap" id="aWeeks"></div>
   </section>
   <section class="card">
+    <header class="ch"><h2>기록 정리</h2><span class="muted">같은 업무가 두 번 저장된 기록을 하나로 합치고, 빈칸이 있는 업무를 찾아요</span></header>
+    <div class="actions" style="margin-top:0"><button class="ghost" id="cleanBtn" type="button">중복 기록 정리</button><span class="muted" id="cleanMeta"></span></div>
+    <div id="aCheck" class="res-list"></div>
+  </section>
+  <section class="card">
     <header class="ch"><h2>내보내기·백업</h2><span class="muted">CSV는 엑셀에서 바로 열려요. 전체 백업은 데이터 저장소에서 Code → Download ZIP으로 받을 수 있어요.</span></header>
     <div class="actions" style="margin-top:0">
       <button class="ghost" id="exTasks" type="button">업무 기록 CSV</button>
       <button class="ghost" id="exWeekly" type="button">주간 매출 요약 CSV</button>
       <button class="ghost" id="exMembers" type="button">회원별 매출 CSV</button>
       <button class="ghost" id="exProducts" type="button">상품별 매출 CSV</button>
+      <button class="ghost" id="exEvents" type="button">이벤트 매출 CSV</button>
       <a class="ghost btnlink" id="repoLink" href="#" target="_blank" rel="noopener noreferrer">데이터 저장소 열기</a>
       <span class="muted" id="exMeta"></span>
     </div>

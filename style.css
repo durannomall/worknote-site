@@ -279,3 +279,19 @@ button.t-body:hover .t-title{text-decoration:underline;text-underline-offset:3px
   .addf.m{grid-template-columns:1fr 1fr}
   .tgrid{grid-template-columns:1fr 1fr}
 }
+
+/* events */
+.evlabel{font-size:14px;font-weight:600;margin-bottom:6px}
+.evlabel .muted{font-weight:400;font-size:13px}
+.evchips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.evchip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--paper2);border-radius:999px;padding:3px 6px 3px 12px;font-size:14px}
+.evchip b{font-variant-numeric:tabular-nums}
+.evchip .x{border:0;background:none;color:var(--muted);cursor:pointer;font-size:15px;line-height:1;padding:2px 6px;border-radius:999px}
+.evchip .x:hover{color:var(--danger);background:var(--paper)}
+.evchip .x[data-armed="1"]{font-size:12px}
+.evform{display:grid;grid-template-columns:150px 1fr auto;gap:6px;max-width:560px}
+.evform input{border:1px solid var(--line);background:var(--paper2);border-radius:6px;padding:7px 9px;min-width:0}
+.evtbl{margin-top:12px}
+.evtbl td.id{font-variant-numeric:tabular-nums;color:var(--muted);white-space:nowrap}
+.ev-empty{color:var(--muted);font-size:14px;margin:12px 0 0}
+@media (max-width:860px){ .evform{grid-template-columns:1fr 1fr} .evform input.ev-nm{grid-column:1 / -1;order:2} }
